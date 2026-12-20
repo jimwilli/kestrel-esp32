@@ -1,0 +1,35 @@
+menu "Kestrel DROP watcher"
+
+    choice KESTREL_UNITS
+        prompt "Units for readings"
+        default KESTREL_UNITS_DEFAULT
+        config KESTREL_UNITS_DEFAULT
+            bool "Metric, altitude in feet"
+        config KESTREL_UNITS_METRIC
+            bool "Metric"
+        config KESTREL_UNITS_US
+            bool "US customary"
+    endchoice
+
+    config KESTREL_RETRY_INTERVAL_S
+        int "Seconds between reconnection attempts"
+        range 10 3600
+        default 300
+
+    config KESTREL_RETRY_WINDOW_MIN
+        int "Minutes to keep trying to reconnect"
+        range 1 1440
+        default 180
+        help
+            After this long, reconnection attempts stop until the device
+            is heard advertising again.
+
+    config KESTREL_MAX_DEVICES
+        int "DROPs remembered"
+        range 1 32
+        default 16
+        help
+            Devices that are watched, being retried or waiting to be heard
+            again. At most BT_NIMBLE_MAX_CONNECTIONS can be connected at once.
+
+endmenu
