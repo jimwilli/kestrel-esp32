@@ -1,1 +1,3 @@
 CONFIG_BT_CTRL_BLE_MAX_ACT=10
+# The board's only port is the built-in USB-Serial/JTAG: use it for the console.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
