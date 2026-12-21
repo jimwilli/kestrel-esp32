@@ -352,9 +352,22 @@ static esp_err_t page_get(httpd_req_t *req)
             PAGE_HEAD, gateway_id());
 
     tprintf(&t, "<h2>Wi-Fi</h2>");
-    input(&t, "Network", "ssid", "text", g_cfg.wifi_ssid, "list=nets required autocomplete=off");
-    tprintf(&t, "<datalist id=nets></datalist><button type=button onclick=scan()>Find networks"
-            "</button><span id=scanmsg class=small></span>");
+    /* A real <select>: Android browsers show a <datalist> only as typing suggestions. */
+    tprintf(&t, "<label for=netsel>Network</label><select id=netsel onchange=pick()>");
+    if (g_cfg.wifi_ssid[0]) {
+        tprintf(&t, "<option value=\"");
+        html(&t, g_cfg.wifi_ssid);
+        tprintf(&t, "\" selected>");
+        html(&t, g_cfg.wifi_ssid);
+        tprintf(&t, "</option>");
+    }
+    tprintf(&t, "<option value=''>Other network (type its name)…</option></select>"
+            "<input id=ssid name=ssid type=text maxlength=32 autocomplete=off autocapitalize=off "
+            "placeholder='Network name' style='margin-top:.4em%s' value=\"",
+            g_cfg.wifi_ssid[0] ? ";display:none" : "");
+    html(&t, g_cfg.wifi_ssid);
+    tprintf(&t, "\"><button type=button onclick=scan()>Find networks</button>"
+            "<span id=scanmsg class=small></span>");
     input(&t, "Password", "wpass", "password", "",
           g_cfg.wifi_pass[0] ? "placeholder='(saved; leave blank to keep)'" : "");
     if (g_cfg.wifi_pass[0])
@@ -421,12 +434,19 @@ static esp_err_t page_get(httpd_req_t *req)
             "$('port').value=dp[s];last=s;$('path').disabled=!s.startsWith('ws');}sch();"
             "function loadca(i){const r=new FileReader();r.onload=()=>$('ca').value=r.result;"
             "r.readAsText(i.files[0]);}"
+            "function pick(){const v=$('netsel').value,other=v==='';"
+            "$('ssid').style.display=other?'':'none';$('ssid').value=v;if(other)$('ssid').focus();}"
+            "function opt(v,t){const o=document.createElement('option');o.value=v;o.textContent=t;"
+            "$('netsel').append(o);}"
             "async function scan(){$('scanmsg').textContent=' looking…';try{"
-            "const l=await (await fetch('/scan')).json();$('nets').innerHTML='';"
-            "l.forEach(n=>{const o=document.createElement('option');o.value=n.ssid;"
-            "o.label=n.ssid+' ('+n.rssi+' dBm'+(n.secure?'':', open')+')';$('nets').append(o);});"
-            "$('scanmsg').textContent=' '+l.length+' found: pick one in the Network box';"
-            "}catch(e){$('scanmsg').textContent=' scan failed';}}"
+            "const l=await (await fetch('/scan')).json();l.sort((a,b)=>b.rssi-a.rssi);"
+            "const cur=$('ssid').value;$('netsel').innerHTML='';"
+            "l.forEach(n=>opt(n.ssid,n.ssid+'  ('+n.rssi+' dBm'+(n.secure?'':', open')+')'));"
+            "if(cur&&!l.some(n=>n.ssid===cur))opt(cur,cur+'  (not found now)');"
+            "opt('','Other network (type its name)…');"
+            "$('netsel').value=cur||(l.length?l[0].ssid:'');pick();"
+            "$('scanmsg').textContent=' '+l.length+' found';"
+            "}catch(e){$('scanmsg').textContent=' scan failed; try again';}}"
             "function show(ok,m){const r=$('result');r.style.display='block';"
             "r.className=ok?'ok':(ok===false?'bad':'');r.textContent=m;}"
             "async function test(){show(null,'Testing… (up to a minute; this page may lose its "
