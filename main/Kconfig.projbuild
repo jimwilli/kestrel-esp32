@@ -11,6 +11,11 @@ menu "Kestrel DROP watcher"
             bool "US customary"
     endchoice
 
+    config KESTREL_REPORT_INTERVAL_S
+        int "Seconds of readings collected into each console report"
+        range 5 3600
+        default 60
+
     config KESTREL_RETRY_INTERVAL_S
         int "Seconds between reconnection attempts"
         range 10 3600

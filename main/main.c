@@ -10,6 +10,7 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "nvs_flash.h"
+#include "report.h"
 #include "watch.h"
 
 static void host_task(void *param)
@@ -36,6 +37,7 @@ void app_main(void)
         printf("Bluetooth failed to start: %s\n", esp_err_to_name(err));
         return;
     }
+    report_init();
     watch_init();
     nimble_port_freertos_init(host_task);
 }

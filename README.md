@@ -7,26 +7,40 @@ serial console.
 * It scans continuously. Each DROP it hears is connected and subscribed to,
   and DROPs heard later are added alongside the ones already watched (up to
   8 connected at once).
-* Every update from a device prints one line:
+* Readings and events are collected for 60 seconds, then printed together
+  as one line of JSON. Once the clock is set, windows end on whole UTC
+  minutes. Formatted for reading here:
 
-      2026-12-20T01:02:05Z  D3 - 3204547  T 24.5°C  RH 45.0%  HI 23.5°C  DP 11.8°C  SP 1013.4 hPa  DA 1284 ft
+      {"window_start": "2026-12-21T01:02:00Z", "window_end": "2026-12-21T01:03:00Z",
+       "messages": [
+        {"time": "2026-12-21T01:02:05Z", "type": "reading", "device": "D3 - 3204547",
+         "address": "DF:E3:40:FC:06:1C",
+         "readings": {"dry_bulb": {"value": 24.5, "unit": "°C"},
+                      "relative_humidity": {"value": 45.0, "unit": "%"}, ...}},
+        {"time": "2026-12-21T01:02:17Z", "type": "missed", "device": "D3 - 3204547",
+         "address": "DF:E3:40:FC:06:1C",
+         "message": "missed reading: disconnected at ... (signal lost); last reading ..."},
+        ...]}
+
+  A reading that the device marks as not valid has `"value": null`. If a
+  window holds more than 40 KB of messages, the rest are counted in
+  `"dropped"`.
 
 * If a device disconnects, or stops sending readings for three update
-  intervals, a `MISSED reading` line is printed in place of the first
-  reading that does not arrive. The firmware then tries to reconnect every
-  5 minutes for 3 hours, printing each attempt and whether it worked:
-
-      ...  D3 - 3204547  MISSED reading: disconnected at 01:02:07Z (signal lost); last reading 01:02:05Z. Reconnecting every 5 min for 3 h
-      ...  D3 - 3204547  RECONNECT attempt 1 of 36
-      ...  D3 - 3204547  RECONNECT attempt 1 of 36 failed (not found)
-
-* After 3 hours it stops trying (`GAVE UP`). If the device is later heard
-  advertising, it reconnects and resumes printing readings.
+  intervals, a `missed` message takes the place of the first reading that
+  does not arrive. The firmware then tries to reconnect every 5 minutes for
+  3 hours, with a `reconnect_attempt` message for each attempt and a
+  `reconnected` or `reconnect_failed` message for its result.
+* After 3 hours it stops trying (`gave_up`). If the device is later heard
+  advertising, it reconnects (`heard_again`) and readings resume.
+* Other message types: `start`, `found`, `watching`, `connect_failed`,
+  `clock`, `table_full`.
 * Time stamps are UTC, taken from the first DROP's clock over the LiNK
-  protocol. Until then, lines show time since boot (`boot+00:00:12`).
+  protocol. Before that, times show time since boot (`boot+00:00:12`).
 
 Settings (`idf.py menuconfig` → *Kestrel DROP watcher*): units (metric with
-altitude in feet, metric, or US), the retry interval and the retry window.
+altitude in feet, metric, or US), the report interval, the retry interval
+and the retry window.
 
 ## Build and flash
 
@@ -40,7 +54,7 @@ not the ESP32-S2).
 ## Layout
 
     main/watch.c        scanning, connections, reconnect schedule
-    main/output.c       time stamps and reading format
+    main/report.c       60-second JSON reports and time stamps
     components/kestrel  LiNK framing, checksum and DROP profile (shared with
                         jimwilli/kestrel)
 

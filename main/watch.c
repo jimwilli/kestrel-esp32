@@ -34,7 +34,7 @@
 #include "kestrel/hdlc.h"
 #include "kestrel/link.h"
 #include "nimble/nimble_port.h"
-#include "output.h"
+#include "report.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "watch";
@@ -133,6 +133,8 @@ static void connect_failed(struct dev *d, const char *reason);
 static int64_t now_us(void) { return esp_timer_get_time(); }
 
 static const char *who(const struct dev *d) { return d->name[0] ? d->name : d->addr_str; }
+
+#define EVENT(t, d, type, ...) report_event((t), who(d), (d)->addr_str, (type), __VA_ARGS__)
 
 static void fmt_duration(int64_t us, char *out, size_t n)
 {
@@ -237,8 +239,9 @@ static void on_advert(const struct ble_gap_disc_desc *desc)
                 d = &s_devs[i];
         if (!d) {
             if (!s_table_full_said)
-                say(now, "-", "a new DROP was heard, but %d are already remembered",
-                    CONFIG_KESTREL_MAX_DEVICES);
+                report_event(now, NULL, NULL, "table_full",
+                             "a new DROP was heard, but %d are already remembered",
+                             CONFIG_KESTREL_MAX_DEVICES);
             s_table_full_said = true;
             return;
         }
@@ -272,14 +275,13 @@ static void connect_start(struct dev *d, int64_t now)
 
     switch (d->why) {
     case WHY_NEW:
-        say(now, who(d), "FOUND %s (%s); connecting", d->model ? d->model : "DROP",
-            d->addr_str);
+        EVENT(now, d, "found", "%s heard; connecting", d->model ? d->model : "DROP");
         break;
     case WHY_RETRY:
-        say(now, who(d), "RECONNECT attempt %d of %d", d->attempt, MAX_ATTEMPTS);
+        EVENT(now, d, "reconnect_attempt", "attempt %d of %d", d->attempt, MAX_ATTEMPTS);
         break;
     case WHY_HEARD_AGAIN:
-        say(now, who(d), "HEARD again; connecting");
+        EVENT(now, d, "heard_again", "heard advertising again; connecting");
         break;
     }
 
@@ -306,21 +308,23 @@ static void connect_failed(struct dev *d, const char *reason)
     d->conn = BLE_HS_CONN_HANDLE_NONE;
     switch (d->why) {
     case WHY_NEW:
-        say(now, who(d), "connect failed (%s); will try again when it is heard", reason);
+        EVENT(now, d, "connect_failed", "connect failed (%s); will try again when it is heard",
+              reason);
         d->st = ST_HEARD;
         d->not_before = now + HEARD_HOLDOFF_US;
         break;
     case WHY_HEARD_AGAIN:
-        say(now, who(d), "reconnect failed (%s); waiting to hear it again", reason);
+        EVENT(now, d, "reconnect_failed", "reconnect failed (%s); waiting to hear it again",
+              reason);
         d->st = ST_DORMANT;
         d->not_before = now + HEARD_HOLDOFF_US;
         break;
     case WHY_RETRY:
-        say(now, who(d), "RECONNECT attempt %d of %d failed (%s)", d->attempt, MAX_ATTEMPTS,
-            reason);
+        EVENT(now, d, "reconnect_failed", "attempt %d of %d failed (%s)", d->attempt,
+              MAX_ATTEMPTS, reason);
         if (d->attempt >= MAX_ATTEMPTS) {
             fmt_duration(RETRY_WINDOW_US, dur, sizeof dur);
-            say(now, who(d), "GAVE UP after %d attempts over %s; will reconnect if it "
+            EVENT(now, d, "gave_up", "gave up after %d attempts over %s; will reconnect if it "
                 "is heard advertising", d->attempt, dur);
             d->st = ST_DORMANT;
             d->heard = false;
@@ -346,35 +350,26 @@ static void watching(struct dev *d)
 
     switch (d->why) {
     case WHY_NEW:
-        say(now, who(d), "WATCHING: %d measurements, an update every %u s",
+        EVENT(now, d, "watching", "watching %d measurements, an update every %u s",
             d->nsubscribed, d->tx_s);
         break;
     case WHY_RETRY:
         fmt_duration(now - d->lost_at, dur, sizeof dur);
-        say(now, who(d), "RECONNECT attempt %d of %d succeeded; watching again "
+        EVENT(now, d, "reconnected", "attempt %d of %d succeeded; watching again "
             "(away %s)", d->attempt, MAX_ATTEMPTS, dur);
         break;
     case WHY_HEARD_AGAIN:
         fmt_duration(now - d->lost_at, dur, sizeof dur);
-        say(now, who(d), "RECONNECTED; watching again (away %s)", dur);
+        EVENT(now, d, "reconnected", "reconnected; watching again (away %s)", dur);
         break;
     }
 }
 
 static void print_batch(struct dev *d)
 {
-    char line[256];
-    size_t n = 0;
-
-    for (int i = 0; i < d->nmeas; i++) {
-        const struct kl_measurement *m = &d->cur[i];
-        if (!d->have[i] || !(m->status & KL_MEAS_EXISTS) || !(m->status & KL_MEAS_ENABLED))
-            continue;
-        n += format_measurement(m, line + n, sizeof line - n);
-    }
     d->batch_pending = false;
     d->last_reading = d->batch_first;
-    say(d->batch_first, who(d), "%s", n ? line + 2 : "(no measurements enabled)");
+    report_reading(d->batch_first, who(d), d->addr_str, d->cur, d->have, d->nmeas);
 }
 
 static void connection_lost(struct dev *d, int reason)
@@ -401,17 +396,18 @@ static void say_missed(struct dev *d)
 {
     char lost[TS_LEN], last[TS_LEN], every[24], window[24];
 
-    format_tod(d->lost_at, lost);
+    format_ts(d->lost_at, lost);
     fmt_duration(RETRY_INTERVAL_US, every, sizeof every);
     fmt_duration(RETRY_WINDOW_US, window, sizeof window);
     if (d->last_reading) {
-        format_tod(d->last_reading, last);
-        say(d->missed_due, who(d), "MISSED reading: disconnected at %s (%s); last reading "
-            "%s. Reconnecting every %s for %s", lost, d->lost_reason, last, every, window);
+        format_ts(d->last_reading, last);
+        EVENT(d->missed_due, d, "missed", "missed reading: disconnected at %s (%s); last "
+              "reading %s. Reconnecting every %s for %s", lost, d->lost_reason, last, every,
+              window);
     } else {
-        say(d->missed_due, who(d), "MISSED reading: disconnected at %s (%s) before the "
-            "first reading. Reconnecting every %s for %s", lost, d->lost_reason, every,
-            window);
+        EVENT(d->missed_due, d, "missed", "missed reading: disconnected at %s (%s) before "
+              "the first reading. Reconnecting every %s for %s", lost, d->lost_reason, every,
+              window);
     }
     d->missed_said = true;
 }
@@ -689,7 +685,7 @@ static void on_link_frame(void *ctx, const uint8_t *payload, size_t n)
     case KL_PKT_DATA:
         if (kl_datetime_decode(p.data, p.size, &dt, NULL)) {
             clock_set_utc(&dt);
-            say(now_us(), who(d), "CLOCK set from this DROP: %04u-%02u-%02u %02u:%02u:%02u UTC",
+            EVENT(now_us(), d, "clock", "clock set from this DROP: %04u-%02u-%02u %02u:%02u:%02u UTC",
                 dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second);
         } else {
             ESP_LOGW(TAG, "%s: time reply not understood", who(d));
@@ -977,11 +973,13 @@ static void tick(struct ble_npl_event *ev)
         }
     }
 
+    report_tick(now);
+
     if (s_synced && !s_connecting) {
         struct dev *d = next_to_connect(now);
         if (d && connections_in_use() >= CONFIG_BT_NIMBLE_MAX_CONNECTIONS) {
             if (d->why == WHY_RETRY) {
-                say(now, who(d), "RECONNECT attempt %d of %d", d->attempt, MAX_ATTEMPTS);
+                EVENT(now, d, "reconnect_attempt", "attempt %d of %d", d->attempt, MAX_ATTEMPTS);
                 connect_failed(d, "all connections in use");
             }
             d = NULL;
@@ -1005,7 +1003,7 @@ static void on_sync(void)
         started = true;
         fmt_duration(RETRY_INTERVAL_US, every, sizeof every);
         fmt_duration(RETRY_WINDOW_US, window, sizeof window);
-        say(now_us(), "-", "listening for Kestrel DROPs (up to %d connected at once; "
+        report_event(now_us(), NULL, NULL, "start", "listening for Kestrel DROPs (up to %d connected at once; "
             "reconnect every %s for %s)", CONFIG_BT_NIMBLE_MAX_CONNECTIONS, every, window);
         ble_npl_callout_init(&s_tick, nimble_port_get_dflt_eventq(), tick, NULL);
     }
