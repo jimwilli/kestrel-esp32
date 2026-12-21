@@ -544,7 +544,20 @@ static esp_err_t scan_get(httpd_req_t *req)
     return r;
 }
 
-/* Phones probe various URLs to detect a sign-in page: send them all here. */
+/*
+ * Android checks for internet access with /generate_204. Answering as the
+ * internet would ("204 No Content") keeps the phone on this network; a
+ * redirect would mark it as needing sign-in, and Android then moves to a
+ * saved network that has internet. The page is then opened by hand.
+ */
+static esp_err_t no_content(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "204 No Content");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+/* Other systems' checks, and any other address: send them to the page. */
 static esp_err_t redirect(httpd_req_t *req, httpd_err_code_t err)
 {
     httpd_resp_set_status(req, "302 Found");
@@ -581,7 +594,7 @@ void setup_start(void)
 
     httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
     hc.stack_size = 8192;
-    hc.max_uri_handlers = 8;
+    hc.max_uri_handlers = 12;
     hc.lru_purge_enable = true;
     if (httpd_start(&s_httpd, &hc) == ESP_OK) {
         const httpd_uri_t uris[] = {
@@ -590,6 +603,9 @@ void setup_start(void)
             {.uri = "/test", .method = HTTP_POST, .handler = test_post},
             {.uri = "/test", .method = HTTP_GET, .handler = test_get},
             {.uri = "/scan", .method = HTTP_GET, .handler = scan_get},
+            {.uri = "/generate_204", .method = HTTP_GET, .handler = no_content},
+            {.uri = "/gen_204", .method = HTTP_GET, .handler = no_content},
+            {.uri = "/favicon.ico", .method = HTTP_GET, .handler = no_content},
         };
         for (size_t i = 0; i < sizeof uris / sizeof uris[0]; i++)
             httpd_register_uri_handler(s_httpd, &uris[i]);
@@ -602,8 +618,8 @@ void setup_start(void)
     s_active = true;
     s_last_use = esp_timer_get_time();
     s_test_state = 0;
-    printf("\nSetup: join the open Wi-Fi network \"%s\" and open http://" AP_IP "/ "
-           "(it closes after 10 minutes without use).\n", s_ssid);
+    printf("\nSetup: join the open Wi-Fi network \"%s\" and open http://" AP_IP "/ in a "
+           "browser (it closes after 10 minutes without use).\n", s_ssid);
     xSemaphoreGive(s_lock);
 }
 
@@ -643,6 +659,10 @@ void setup_init(void)
     };
     s_lock = xSemaphoreCreateMutex();
     gpio_config(&io);
+    /* Not-found requests are redirected, and phones drop connections when
+     * they leave: neither is worth a warning on the console. */
+    esp_log_level_set("httpd_uri", ESP_LOG_ERROR);
+    esp_log_level_set("httpd_txrx", ESP_LOG_ERROR);
     xTaskCreate(setup_task, "setup", 3072, NULL, 2, NULL);
     if (!g_cfg.configured)
         setup_start();
