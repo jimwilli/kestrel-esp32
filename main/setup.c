@@ -218,7 +218,7 @@ static char *read_body(httpd_req_t *req)
 static const char *form_to_config(const char *body, const struct config *base, struct config *c)
 {
     static char ca[CFG_CA_MAX + 1];
-    char v[CFG_STR];
+    char v[CFG_STR], v2[sizeof c->cf_secret];
 
     *c = *base;
     c->ca_pem = NULL;
@@ -257,6 +257,14 @@ static const char *form_to_config(const char *body, const struct config *base, s
     field(body, "report", v, sizeof v);
     long rep = strtol(v, NULL, 10);
     c->console_json = field(body, "console", v, sizeof v);
+    field(body, "cfid", c->cf_id, sizeof c->cf_id);
+    trim(c->cf_id);
+    if (field(body, "cfsecret", v2, sizeof v2) && v2[0]) {
+        trim(v2);
+        snprintf(c->cf_secret, sizeof c->cf_secret, "%s", v2);
+    }
+    if (!c->cf_id[0])
+        c->cf_secret[0] = '\0';
     field(body, "ca", ca, sizeof ca);
     trim(ca);
 
@@ -285,8 +293,15 @@ static const char *form_to_config(const char *body, const struct config *base, s
             return "The CA certificate must be in PEM form (-----BEGIN CERTIFICATE-----).";
         c->ca_pem = ca; /* static: valid until the next form */
     }
-    if (scheme_is_tls(c->scheme) && c->host[0] && !c->ca_pem)
-        return "wss and mqtts need the CA certificate that signed the server's certificate.";
+    /* Header values: printable, no spaces, so they cannot break the request. */
+    for (const char *p = c->cf_id; *p; p++)
+        if (*p <= ' ' || *p > '~')
+            return "The Cloudflare Access client ID contains spaces or unusual characters.";
+    for (const char *p = c->cf_secret; *p; p++)
+        if (*p <= ' ' || *p > '~')
+            return "The Cloudflare Access client secret contains spaces or unusual characters.";
+    if (c->cf_id[0] && !c->cf_secret[0])
+        return "A Cloudflare Access client ID needs its client secret.";
     return NULL;
 }
 
@@ -374,9 +389,21 @@ static esp_err_t page_get(httpd_req_t *req)
     snprintf(num, sizeof num, "%u", g_cfg.keepalive);
     input(&t, "Keep-alive (s)", "keepalive", "number", num, "min=10 max=3600");
     tprintf(&t, "</div></div><label for=ca>CA certificate (PEM, for wss and mqtts)</label>"
-            "<textarea id=ca name=ca placeholder='-----BEGIN CERTIFICATE-----'>");
+            "<textarea id=ca name=ca placeholder='Blank: trust the usual public certificate "
+            "authorities. Paste a PEM certificate to trust only that CA (needed for a private "
+            "CA).'>");
     html(&t, g_cfg.ca_pem);
     tprintf(&t, "</textarea><input type=file accept='.pem,.crt,.cer' onchange=loadca(this)>");
+
+    tprintf(&t, "<h2>Cloudflare Access (optional)</h2><p class=small>For ws and wss: a service "
+            "token sent as CF-Access-Client-Id and CF-Access-Client-Secret headers when the "
+            "WebSocket connection opens.</p>");
+    input(&t, "Client ID", "cfid", "text", g_cfg.cf_id,
+          "placeholder='xxxxxxxx.access' autocapitalize=off autocomplete=off");
+    input(&t, "Client secret", "cfsecret", "password", "",
+          g_cfg.cf_secret[0] ? "placeholder='(saved; leave blank to keep)' autocomplete=off"
+                             : "autocomplete=off");
+    tprintf(&t, "<p class=small>Clear the client ID to stop sending the headers.</p>");
 
     tprintf(&t, "<h2>Other</h2>");
     input(&t, "NTP server", "ntp", "text", g_cfg.ntp, "placeholder='blank: use the DROP clock'");

@@ -6,6 +6,7 @@
 #include <sys/time.h>
 
 #include "esp_event.h"
+#include "esp_crt_bundle.h"
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
@@ -15,6 +16,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "esp_transport_ws.h"
 #include "mqtt_client.h"
 #include "report.h"
 
@@ -159,8 +161,12 @@ static void fill_mqtt_cfg(const struct config *c, const char *uri, esp_mqtt_clie
 {
     memset(m, 0, sizeof *m);
     m->broker.address.uri = uri;
-    if (scheme_is_tls(c->scheme) && c->ca_pem && c->ca_pem[0])
-        m->broker.verification.certificate = c->ca_pem;
+    if (scheme_is_tls(c->scheme)) {
+        if (c->ca_pem && c->ca_pem[0])
+            m->broker.verification.certificate = c->ca_pem;
+        else
+            m->broker.verification.crt_bundle_attach = esp_crt_bundle_attach; /* public CAs */
+    }
     if (c->user[0])
         m->credentials.username = c->user;
     if (c->pass[0])
@@ -170,11 +176,33 @@ static void fill_mqtt_cfg(const struct config *c, const char *uri, esp_mqtt_clie
     m->network.reconnect_timeout_ms = 10000;
 }
 
+/*
+ * Extra headers for the WebSocket upgrade (Cloudflare Access). The client
+ * creates its transport afresh for each connection attempt and reports
+ * MQTT_EVENT_BEFORE_CONNECT just before using it, so they are set then.
+ */
+static void set_ws_headers(esp_mqtt_client_handle_t client, const struct config *c)
+{
+    char h[2 * (CFG_STR + 32) + 64];
+
+    if (!scheme_is_ws(c->scheme) || !c->cf_id[0])
+        return;
+    esp_transport_handle_t t = esp_mqtt_client_get_transport(client, (char *)scheme_name(c->scheme));
+    if (!t)
+        return;
+    snprintf(h, sizeof h, "CF-Access-Client-Id: %s\r\nCF-Access-Client-Secret: %s\r\n", c->cf_id,
+             c->cf_secret);
+    esp_transport_ws_set_headers(t, h);
+}
+
 static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     esp_mqtt_event_handle_t e = data;
 
     switch ((esp_mqtt_event_id_t)id) {
+    case MQTT_EVENT_BEFORE_CONNECT:
+        set_ws_headers(e->client, &g_cfg);
+        break;
     case MQTT_EVENT_CONNECTED:
         ESP_LOGW(TAG, "MQTT connected to %s", s_uri);
         esp_mqtt_client_publish(s_mqtt, s_status_topic, "online", 0, 1, 1);
@@ -358,7 +386,9 @@ static char s_test_detail[48];
 static void test_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     esp_mqtt_event_handle_t e = data;
-    if (id == MQTT_EVENT_CONNECTED) {
+    if (id == MQTT_EVENT_BEFORE_CONNECT) {
+        set_ws_headers(e->client, arg);
+    } else if (id == MQTT_EVENT_CONNECTED) {
         xEventGroupSetBits(s_ev, BIT_TEST_UP);
     } else if (id == MQTT_EVENT_ERROR) {
         if (e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
@@ -416,7 +446,7 @@ bool net_test(const struct config *c, char *msg, size_t n)
         snprintf(msg, n, "Wi-Fi joined. MQTT settings not accepted.");
         goto restore;
     }
-    esp_mqtt_client_register_event(t, ESP_EVENT_ANY_ID, test_event, NULL);
+    esp_mqtt_client_register_event(t, ESP_EVENT_ANY_ID, test_event, (void *)c);
     esp_mqtt_client_start(t);
     b = xEventGroupWaitBits(s_ev, BIT_TEST_UP | BIT_TEST_FAIL, pdFALSE, pdFALSE,
                             pdMS_TO_TICKS(15000));

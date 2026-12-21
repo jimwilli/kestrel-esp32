@@ -30,7 +30,9 @@ struct config {
     char ntp[CFG_STR];   /* NTP server; empty for none */
     uint16_t report_s;   /* report window */
     bool console_json;   /* also print reports on the console */
-    char *ca_pem;        /* CA certificate for wss/mqtts, or NULL */
+    char cf_id[CFG_STR + 32];     /* Cloudflare Access service token, sent as  */
+    char cf_secret[CFG_STR + 32]; /* headers on the WebSocket upgrade; or empty */
+    char *ca_pem;        /* CA certificate for wss/mqtts, or NULL for the built-in bundle */
 };
 
 /* The settings in use. Changes are saved and take effect after a restart. */

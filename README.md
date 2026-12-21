@@ -36,13 +36,21 @@ The page sets:
 
 * Wi-Fi network (with a scan) and password
 * MQTT protocol (`ws`, `wss`, `mqtt`, `mqtts`), host, port, WebSocket path,
-  username, password, client ID, topic prefix, QoS (0 or 1), keep-alive,
-  and the CA certificate (PEM) used to check the server for `wss`/`mqtts`
+  username, password, client ID, topic prefix, QoS (0 or 1) and keep-alive
+* For `wss`/`mqtts`, the CA certificate (PEM) that the server's certificate
+  must chain to. Left blank, the gateway trusts ESP-IDF's bundle of common
+  public root certificates instead, which suits servers with public
+  certificates (such as Cloudflare's, whose issuing CA can change)
+* Cloudflare Access service token (optional): a client ID and secret, sent
+  as `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers when the
+  WebSocket connection opens (`ws` and `wss` only)
 * NTP server, report interval, and whether to print JSON on the console
 
 **Test** tries the settings (joins the network and connects to the broker)
 and shows the result. **Save and restart** stores them in NVS and restarts.
-Saved passwords are never shown; leave a password blank to keep it.
+Saved passwords and secrets are never shown; leave one blank to keep it.
+Settings are stored unencrypted in the ESP32's flash, so anyone holding the
+board can read them.
 
 ## MQTT topics
 
