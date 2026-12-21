@@ -25,6 +25,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -60,6 +61,7 @@ enum why { WHY_NEW, WHY_RETRY, WHY_HEARD_AGAIN };
 
 enum step {
     STEP_DISC_SVC, STEP_DISC_CHRS, STEP_DISC_DSCS, STEP_READ_SETTINGS, STEP_READ_NAME,
+    STEP_READ_SERIAL,
     STEP_MDS_SVC, STEP_MDS_CHRS, STEP_MDS_DSCS, STEP_MDS_CCCD, STEP_LINK_SEND,
     STEP_LINK_WAIT, STEP_LINK_ACK, STEP_SUBSCRIBE, STEP_DONE,
 };
@@ -75,6 +77,8 @@ struct dev {
     char addr_str[18];
     char name[KL_DROP_NAME_MAX + 1];
     const char *model;
+    uint16_t model_code;
+    char serial[24];
     uint16_t conn;
 
     /* Scheduling */
@@ -84,11 +88,10 @@ struct dev {
     int64_t lost_at;      /* LOST: when the connection went */
     int64_t missed_due;   /* LOST: when the first reading was missed */
     bool missed_said;
-    char lost_reason[48];
+    int lost_reason;
     int attempt;          /* LOST: attempts made */
     int64_t next_attempt; /* LOST */
-    const char *term_reason; /* we closed it: why */
-    char stall_msg[40];
+    int term_reason; /* we closed it: why (0: we did not) */
 
     /* GATT setup */
     enum step step;
@@ -126,7 +129,7 @@ static ble_uuid_any_t s_drop_svc, s_mds_svc, s_mds_p2c, s_mds_c2p;
 
 static int gap_event(struct ble_gap_event *ev, void *arg);
 static void step(struct dev *d);
-static void connect_failed(struct dev *d, const char *reason);
+static void connect_failed(struct dev *d, int reason);
 
 /* ---------- helpers ---------- */
 
@@ -134,41 +137,27 @@ static int64_t now_us(void) { return esp_timer_get_time(); }
 
 static const char *who(const struct dev *d) { return d->name[0] ? d->name : d->addr_str; }
 
-#define EVENT(t, d, type, ...) report_event((t), who(d), (d)->addr_str, (type), __VA_ARGS__)
-
-static void fmt_duration(int64_t us, char *out, size_t n)
+static struct report_dev rdev(const struct dev *d)
 {
-    int64_t s = us / S_US;
-    if (s % 3600 == 0)
-        snprintf(out, n, "%d h", (int)(s / 3600));
-    else if (s >= 3600)
-        snprintf(out, n, "%d h %d min", (int)(s / 3600), (int)(s / 60 % 60));
-    else if (s % 60 == 0)
-        snprintf(out, n, "%d min", (int)(s / 60));
-    else
-        snprintf(out, n, "%d s", (int)s);
+    return (struct report_dev){
+        .slot = (int)(d - s_devs), .name = who(d), .address = d->addr_str,
+        .serial = d->serial[0] ? d->serial : NULL, .model = d->model_code};
 }
 
-static const char *hci_reason(int reason, char *buf, size_t n)
+#define EVENT(t, d, code, a, b, c)                                                         \
+    do {                                                                                   \
+        struct report_dev r_ = rdev(d);                                                    \
+        report_event((t), &r_, (code), (a), (b), (c));                                     \
+    } while (0)
+
+/* Reason code (see report.h) for a NimBLE status. */
+static int norm_reason(int st)
 {
-    if (reason == BLE_HS_ETIMEOUT)
-        return "not found";
-    switch (reason - BLE_HS_ERR_HCI_BASE) {
-    case BLE_ERR_CONN_SPVN_TMO:
-        return "signal lost";
-    case BLE_ERR_REM_USER_CONN_TERM:
-        return "closed by the device";
-    case BLE_ERR_RD_CONN_TERM_PWROFF:
-        return "device powered off";
-    case BLE_ERR_CONN_TERM_LOCAL:
-        return "closed by the ESP32";
-    case BLE_ERR_CONN_ESTABLISHMENT:
-        return "connection could not be established";
-    case BLE_ERR_LMP_LL_RSP_TMO:
-        return "link layer timeout";
-    }
-    snprintf(buf, n, "error 0x%x", reason);
-    return buf;
+    if (st == BLE_HS_ETIMEOUT)
+        return REASON_NOT_FOUND;
+    if (st > BLE_HS_ERR_HCI_BASE && st < BLE_HS_ERR_HCI_BASE + 0x100)
+        return st - BLE_HS_ERR_HCI_BASE;
+    return REASON_ERROR;
 }
 
 static struct dev *find_by_addr(const ble_addr_t *a)
@@ -225,10 +214,13 @@ static void on_advert(const struct ble_gap_disc_desc *desc)
 
     struct dev *d = find_by_addr(&desc->addr);
     const char *model = NULL;
+    uint16_t model_code = 0;
 
     if (f.mfg_data && f.mfg_data_len >= 4 &&
-        kl_get_le16(f.mfg_data) == KL_NK_COMPANY_ID)
-        model = kl_drop_model_name(kl_get_le16(f.mfg_data + 2));
+        kl_get_le16(f.mfg_data) == KL_NK_COMPANY_ID) {
+        model_code = kl_get_le16(f.mfg_data + 2);
+        model = kl_drop_model_name(model_code);
+    }
     if (!d && !model)
         return; /* not a DROP, or a scan response we cannot place yet */
 
@@ -239,9 +231,7 @@ static void on_advert(const struct ble_gap_disc_desc *desc)
                 d = &s_devs[i];
         if (!d) {
             if (!s_table_full_said)
-                report_event(now, NULL, NULL, "table_full",
-                             "a new DROP was heard, but %d are already remembered",
-                             CONFIG_KESTREL_MAX_DEVICES);
+                report_event(now, NULL, EV_TABLE_FULL, CONFIG_KESTREL_MAX_DEVICES, 0, 0);
             s_table_full_said = true;
             return;
         }
@@ -255,8 +245,10 @@ static void on_advert(const struct ble_gap_disc_desc *desc)
         d->conn = BLE_HS_CONN_HANDLE_NONE;
         d->not_before = now + NAME_WAIT_US;
     }
-    if (model)
+    if (model) {
         d->model = model;
+        d->model_code = model_code;
+    }
     if (f.name && f.name_len > 0 && d->st != ST_WATCHING) {
         size_t n = f.name_len < KL_DROP_NAME_MAX ? f.name_len : KL_DROP_NAME_MAX;
         memcpy(d->name, f.name, n);
@@ -275,59 +267,51 @@ static void connect_start(struct dev *d, int64_t now)
 
     switch (d->why) {
     case WHY_NEW:
-        EVENT(now, d, "found", "%s heard; connecting", d->model ? d->model : "DROP");
+        EVENT(now, d, EV_FOUND, 0, 0, 0);
         break;
     case WHY_RETRY:
-        EVENT(now, d, "reconnect_attempt", "attempt %d of %d", d->attempt, MAX_ATTEMPTS);
+        EVENT(now, d, EV_RECONNECT_ATTEMPT, d->attempt, MAX_ATTEMPTS, 0);
         break;
     case WHY_HEARD_AGAIN:
-        EVENT(now, d, "heard_again", "heard advertising again; connecting");
+        EVENT(now, d, EV_HEARD_AGAIN, 0, 0, 0);
         break;
     }
 
     d->heard = false;
-    d->term_reason = NULL;
+    d->term_reason = 0;
     d->st = ST_CONNECTING;
     s_connecting = d;
     int rc = ble_gap_connect(s_own_addr_type, &d->addr, CONNECT_TIMEOUT_MS, NULL,
                              gap_event, d);
     if (rc != 0) {
-        char buf[24];
+        ESP_LOGW(TAG, "%s: connect request failed: %d", who(d), rc);
         s_connecting = NULL;
-        snprintf(buf, sizeof buf, "error %d", rc);
-        connect_failed(d, buf);
+        connect_failed(d, REASON_ERROR);
     }
 }
 
 /* A connection attempt or its setup failed; the link (if any) is gone. */
-static void connect_failed(struct dev *d, const char *reason)
+static void connect_failed(struct dev *d, int reason)
 {
     int64_t now = now_us();
-    char dur[24];
 
     d->conn = BLE_HS_CONN_HANDLE_NONE;
     switch (d->why) {
     case WHY_NEW:
-        EVENT(now, d, "connect_failed", "connect failed (%s); will try again when it is heard",
-              reason);
+        EVENT(now, d, EV_CONNECT_FAILED, reason, 0, 0);
         d->st = ST_HEARD;
         d->not_before = now + HEARD_HOLDOFF_US;
         break;
     case WHY_HEARD_AGAIN:
-        EVENT(now, d, "reconnect_failed", "reconnect failed (%s); waiting to hear it again",
-              reason);
+        EVENT(now, d, EV_RECONNECT_FAILED, 0, MAX_ATTEMPTS, reason);
         d->st = ST_DORMANT;
         d->not_before = now + HEARD_HOLDOFF_US;
         break;
     case WHY_RETRY:
-        EVENT(now, d, "reconnect_failed", "attempt %d of %d failed (%s)", d->attempt,
-              MAX_ATTEMPTS, reason);
+        EVENT(now, d, EV_RECONNECT_FAILED, d->attempt, MAX_ATTEMPTS, reason);
         if (d->attempt >= MAX_ATTEMPTS) {
-            fmt_duration(RETRY_WINDOW_US, dur, sizeof dur);
-            EVENT(now, d, "gave_up", "gave up after %d attempts over %s; will reconnect if it "
-                "is heard advertising", d->attempt, dur);
+            EVENT(now, d, EV_GAVE_UP, d->attempt, RETRY_WINDOW_US / S_US, 0);
             d->st = ST_DORMANT;
-            d->heard = false;
             d->not_before = 0;
         } else {
             d->st = ST_LOST;
@@ -340,7 +324,6 @@ static void connect_failed(struct dev *d, const char *reason)
 static void watching(struct dev *d)
 {
     int64_t now = now_us();
-    char dur[24];
 
     d->st = ST_WATCHING;
     d->watch_start = now;
@@ -350,17 +333,13 @@ static void watching(struct dev *d)
 
     switch (d->why) {
     case WHY_NEW:
-        EVENT(now, d, "watching", "watching %d measurements, an update every %u s",
-            d->nsubscribed, d->tx_s);
+        EVENT(now, d, EV_WATCHING, d->nsubscribed, d->tx_s, 0);
         break;
     case WHY_RETRY:
-        fmt_duration(now - d->lost_at, dur, sizeof dur);
-        EVENT(now, d, "reconnected", "attempt %d of %d succeeded; watching again "
-            "(away %s)", d->attempt, MAX_ATTEMPTS, dur);
+        EVENT(now, d, EV_RECONNECTED, d->attempt, MAX_ATTEMPTS, (now - d->lost_at) / S_US);
         break;
     case WHY_HEARD_AGAIN:
-        fmt_duration(now - d->lost_at, dur, sizeof dur);
-        EVENT(now, d, "reconnected", "reconnected; watching again (away %s)", dur);
+        EVENT(now, d, EV_RECONNECTED, 0, MAX_ATTEMPTS, (now - d->lost_at) / S_US);
         break;
     }
 }
@@ -369,18 +348,17 @@ static void print_batch(struct dev *d)
 {
     d->batch_pending = false;
     d->last_reading = d->batch_first;
-    report_reading(d->batch_first, who(d), d->addr_str, d->cur, d->have, d->nmeas);
+    struct report_dev r = rdev(d);
+    report_reading(d->batch_first, &r, d->cur, d->have, d->nmeas);
 }
 
 static void connection_lost(struct dev *d, int reason)
 {
     int64_t now = now_us();
-    char buf[24];
 
     if (d->batch_pending)
         print_batch(d);
-    snprintf(d->lost_reason, sizeof d->lost_reason, "%s",
-             d->term_reason ? d->term_reason : hci_reason(reason, buf, sizeof buf));
+    d->lost_reason = d->term_reason ? d->term_reason : norm_reason(reason);
     d->st = ST_LOST;
     d->conn = BLE_HS_CONN_HANDLE_NONE;
     d->lost_at = now;
@@ -394,21 +372,7 @@ static void connection_lost(struct dev *d, int reason)
 
 static void say_missed(struct dev *d)
 {
-    char lost[TS_LEN], last[TS_LEN], every[24], window[24];
-
-    format_ts(d->lost_at, lost);
-    fmt_duration(RETRY_INTERVAL_US, every, sizeof every);
-    fmt_duration(RETRY_WINDOW_US, window, sizeof window);
-    if (d->last_reading) {
-        format_ts(d->last_reading, last);
-        EVENT(d->missed_due, d, "missed", "missed reading: disconnected at %s (%s); last "
-              "reading %s. Reconnecting every %s for %s", lost, d->lost_reason, last, every,
-              window);
-    } else {
-        EVENT(d->missed_due, d, "missed", "missed reading: disconnected at %s (%s) before "
-              "the first reading. Reconnecting every %s for %s", lost, d->lost_reason, every,
-              window);
-    }
+    EVENT(d->missed_due, d, EV_MISSED, d->lost_reason, d->lost_at, d->last_reading);
     d->missed_said = true;
 }
 
@@ -421,12 +385,11 @@ static bool setup_current(struct dev *d, uint16_t conn)
 
 static void setup_fail(struct dev *d, const char *what, int status)
 {
-    char reason[48];
     uint16_t conn = d->conn;
 
-    snprintf(reason, sizeof reason, "%s failed: error %d", what, status);
+    ESP_LOGW(TAG, "%s: %s failed: error %d", who(d), what, status);
     /* connect_failed() moves the state on, so the disconnect event is ignored. */
-    connect_failed(d, reason);
+    connect_failed(d, REASON_SETUP);
     ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
 }
 
@@ -602,8 +565,54 @@ static int on_read(uint16_t conn, const struct ble_gatt_error *err,
                 d->name[len] = '\0';
             }
         }
-        d->step = STEP_MDS_SVC;
+        d->step = STEP_READ_SERIAL;
     }
+    step(d);
+    return 0;
+}
+
+/* The serial number names the device in MQTT topics. Fall back on the
+ * digits at the end of the name ("D3 - 3204547"), then the address. */
+static void serial_fallback(struct dev *d)
+{
+    size_t n = strlen(d->name), i = n;
+    while (i > 0 && d->name[i - 1] >= '0' && d->name[i - 1] <= '9')
+        i--;
+    if (n - i >= 4) {
+        snprintf(d->serial, sizeof d->serial, "%s", d->name + i);
+        return;
+    }
+    size_t o = 0;
+    for (const char *p = d->addr_str; *p && o + 1 < sizeof d->serial; p++)
+        if (*p != ':')
+            d->serial[o++] = *p;
+    d->serial[o] = '\0';
+}
+
+static int on_serial(uint16_t conn, const struct ble_gatt_error *err, struct ble_gatt_attr *attr,
+                     void *arg)
+{
+    struct dev *d = arg;
+
+    if (!setup_current(d, conn))
+        return 0;
+    if (err->status == 0) {
+        uint8_t buf[sizeof d->serial];
+        uint16_t n = 0;
+        if (!d->serial[0] && attr && attr->om &&
+            ble_hs_mbuf_to_flat(attr->om, buf, sizeof buf - 1, &n) == 0) {
+            size_t o = 0;
+            for (uint16_t i = 0; i < n; i++)
+                if (buf[i] > ' ' && buf[i] < 0x7F && buf[i] != '/' && buf[i] != '+' &&
+                    buf[i] != '#')
+                    d->serial[o++] = (char)buf[i]; /* safe in a topic */
+            d->serial[o] = '\0';
+        }
+        return 0;
+    }
+    if (!d->serial[0])
+        serial_fallback(d);
+    d->step = STEP_MDS_SVC;
     step(d);
     return 0;
 }
@@ -685,8 +694,7 @@ static void on_link_frame(void *ctx, const uint8_t *payload, size_t n)
     case KL_PKT_DATA:
         if (kl_datetime_decode(p.data, p.size, &dt, NULL)) {
             clock_set_utc(&dt);
-            EVENT(now_us(), d, "clock", "clock set from this DROP: %04u-%02u-%02u %02u:%02u:%02u UTC",
-                dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second);
+            EVENT(now_us(), d, EV_CLOCK, 0, (int64_t)time(NULL), 0);
         } else {
             ESP_LOGW(TAG, "%s: time reply not understood", who(d));
         }
@@ -755,11 +763,19 @@ static void step(struct dev *d)
         break;
     case STEP_READ_NAME:
         if (!d->name_h) {
-            d->step = STEP_MDS_SVC;
+            d->step = STEP_READ_SERIAL;
             step(d);
             return;
         }
         rc = ble_gattc_read(d->conn, d->name_h, on_read, d);
+        break;
+    case STEP_READ_SERIAL:
+        if (d->serial[0]) { /* known from an earlier connection */
+            d->step = STEP_MDS_SVC;
+            step(d);
+            return;
+        }
+        rc = ble_gattc_read_by_uuid(d->conn, 1, 0xFFFF, BLE_UUID16_DECLARE(0x2A25), on_serial, d);
         break;
     case STEP_MDS_SVC:
         if (clock_is_set()) { /* only needed until the clock is set */
@@ -880,7 +896,6 @@ static void on_notify(struct dev *d, const struct ble_gap_event *ev)
 static int gap_event(struct ble_gap_event *ev, void *arg)
 {
     struct dev *d = arg;
-    char buf[24];
 
     switch (ev->type) {
     case BLE_GAP_EVENT_DISC:
@@ -892,7 +907,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         if (ev->connect.status == 0)
             setup_begin(d, ev->connect.conn_handle);
         else
-            connect_failed(d, hci_reason(ev->connect.status, buf, sizeof buf));
+            connect_failed(d, norm_reason(ev->connect.status));
         scan_start();
         break;
     case BLE_GAP_EVENT_DISCONNECT:
@@ -901,10 +916,7 @@ static int gap_event(struct ble_gap_event *ev, void *arg)
         if (d->st == ST_WATCHING) {
             connection_lost(d, ev->disconnect.reason);
         } else if (d->st == ST_SETUP) {
-            const char *r = hci_reason(ev->disconnect.reason, buf, sizeof buf);
-            char reason[48];
-            snprintf(reason, sizeof reason, "disconnected during setup: %s", r);
-            connect_failed(d, reason);
+            connect_failed(d, norm_reason(ev->disconnect.reason));
         }
         break;
     case BLE_GAP_EVENT_NOTIFY_RX:
@@ -953,9 +965,7 @@ static void tick(struct ble_npl_event *ev)
             int64_t ref = d->last_reading ? d->last_reading : d->watch_start;
             int64_t limit = STALL_UPDATES * d->tx_s * S_US + MISSED_GRACE_US;
             if (!d->term_reason && now - ref > limit) {
-                snprintf(d->stall_msg, sizeof d->stall_msg, "no readings for %d s",
-                         (int)((now - ref) / S_US));
-                d->term_reason = d->stall_msg;
+                d->term_reason = REASON_NO_READINGS;
                 ble_gap_terminate(d->conn, BLE_ERR_REM_USER_CONN_TERM);
             }
             break;
@@ -979,8 +989,8 @@ static void tick(struct ble_npl_event *ev)
         struct dev *d = next_to_connect(now);
         if (d && connections_in_use() >= CONFIG_BT_NIMBLE_MAX_CONNECTIONS) {
             if (d->why == WHY_RETRY) {
-                EVENT(now, d, "reconnect_attempt", "attempt %d of %d", d->attempt, MAX_ATTEMPTS);
-                connect_failed(d, "all connections in use");
+                EVENT(now, d, EV_RECONNECT_ATTEMPT, d->attempt, MAX_ATTEMPTS, 0);
+                connect_failed(d, REASON_NO_CONNECTION);
             }
             d = NULL;
         }
@@ -994,17 +1004,14 @@ static void tick(struct ble_npl_event *ev)
 static void on_sync(void)
 {
     static bool started;
-    char every[24], window[24];
 
     ble_hs_util_ensure_addr(0);
     ble_hs_id_infer_auto(0, &s_own_addr_type);
     s_synced = true;
     if (!started) {
         started = true;
-        fmt_duration(RETRY_INTERVAL_US, every, sizeof every);
-        fmt_duration(RETRY_WINDOW_US, window, sizeof window);
-        report_event(now_us(), NULL, NULL, "start", "listening for Kestrel DROPs (up to %d connected at once; "
-            "reconnect every %s for %s)", CONFIG_BT_NIMBLE_MAX_CONNECTIONS, every, window);
+        report_event(now_us(), NULL, EV_START, CONFIG_BT_NIMBLE_MAX_CONNECTIONS,
+                     RETRY_INTERVAL_US / S_US, RETRY_WINDOW_US / S_US);
         ble_npl_callout_init(&s_tick, nimble_port_get_dflt_eventq(), tick, NULL);
     }
     scan_start();

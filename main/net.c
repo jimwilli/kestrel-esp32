@@ -1,0 +1,475 @@
+#include "net.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "mqtt_client.h"
+#include "report.h"
+
+static const char *TAG = "net";
+
+#define OUTBOX_BYTES (32 * 1024) /* messages waiting for the broker */
+#define OUTBOX_MSGS 128
+#define PUBACK_TIMEOUT_MS 10000
+
+#define BIT_GOT_IP BIT0
+#define BIT_STA_FAIL BIT1
+#define BIT_MQTT_UP BIT2
+#define BIT_TEST_UP BIT3
+#define BIT_TEST_FAIL BIT4
+
+static EventGroupHandle_t s_ev;
+static esp_netif_t *s_sta, *s_ap;
+static esp_timer_handle_t s_retry_timer;
+static int s_backoff_s = 2;
+static volatile bool s_testing;
+static volatile int s_last_reason;
+static bool s_sntp_started;
+
+static esp_mqtt_client_handle_t s_mqtt;
+static char s_status_topic[CFG_STR + 40];
+static char s_uri[CFG_STR * 2 + 16];
+static TaskHandle_t s_pub_task;
+static SemaphoreHandle_t s_puback; /* given on each PUBACK */
+static volatile int s_last_acked = -1;
+
+/* ---------- outbox ---------- */
+
+struct msg {
+    char *topic;
+    uint8_t *data;
+    size_t len;
+};
+
+static SemaphoreHandle_t s_lock;
+static struct msg s_box[OUTBOX_MSGS];
+static int s_head, s_count;
+static size_t s_bytes;
+static unsigned s_dropped;
+
+static void box_pop(void)
+{
+    struct msg *m = &s_box[s_head];
+    s_bytes -= m->len + strlen(m->topic);
+    free(m->topic);
+    free(m->data);
+    s_head = (s_head + 1) % OUTBOX_MSGS;
+    s_count--;
+}
+
+void net_publish(const char *topic, const uint8_t *data, size_t len)
+{
+    if (!g_cfg.configured || !g_cfg.host[0] || len + strlen(topic) > OUTBOX_BYTES)
+        return;
+    struct msg m = {.topic = strdup(topic), .data = malloc(len), .len = len};
+    if (!m.topic || !m.data) {
+        free(m.topic);
+        free(m.data);
+        return;
+    }
+    memcpy(m.data, data, len);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    while (s_count && (s_count == OUTBOX_MSGS || s_bytes + len + strlen(topic) > OUTBOX_BYTES)) {
+        box_pop(); /* the oldest goes */
+        s_dropped++;
+    }
+    s_box[(s_head + s_count) % OUTBOX_MSGS] = m;
+    s_count++;
+    s_bytes += len + strlen(topic);
+    xSemaphoreGive(s_lock);
+    if (s_pub_task)
+        xTaskNotifyGive(s_pub_task);
+}
+
+/* Sends queued messages while the broker is connected. With QoS 1 a message
+ * leaves the queue only once the broker has acknowledged it. */
+static void publisher_task(void *arg)
+{
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
+        while (xEventGroupGetBits(s_ev) & BIT_MQTT_UP) {
+            char *topic;
+            uint8_t *data;
+            size_t len;
+
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (!s_count) {
+                xSemaphoreGive(s_lock);
+                break;
+            }
+            /* Copy out, so the queue can change while this is sent. */
+            topic = strdup(s_box[s_head].topic);
+            len = s_box[s_head].len;
+            data = malloc(len);
+            if (data)
+                memcpy(data, s_box[s_head].data, len);
+            xSemaphoreGive(s_lock);
+            if (!topic || !data) {
+                free(topic);
+                free(data);
+                break;
+            }
+
+            int id = esp_mqtt_client_publish(s_mqtt, topic, (const char *)data, (int)len,
+                                             g_cfg.qos, 0);
+            bool ok = id >= 0;
+            if (ok && g_cfg.qos > 0) {
+                /* The acknowledgement may already have arrived. */
+                TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(PUBACK_TIMEOUT_MS);
+                while (s_last_acked != id) {
+                    TickType_t now = xTaskGetTickCount();
+                    if ((int32_t)(until - now) <= 0 || !xSemaphoreTake(s_puback, until - now))
+                        break;
+                }
+                ok = s_last_acked == id;
+            }
+            free(topic);
+            free(data);
+            if (!ok)
+                break; /* try again later */
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            if (s_count)
+                box_pop();
+            xSemaphoreGive(s_lock);
+        }
+    }
+}
+
+/* ---------- MQTT ---------- */
+
+static void build_uri(const struct config *c, char *out, size_t n)
+{
+    snprintf(out, n, "%s://%s:%u%s", scheme_name(c->scheme), c->host, c->port,
+             scheme_is_ws(c->scheme) ? (c->path[0] ? c->path : "/") : "");
+}
+
+static void fill_mqtt_cfg(const struct config *c, const char *uri, esp_mqtt_client_config_t *m)
+{
+    memset(m, 0, sizeof *m);
+    m->broker.address.uri = uri;
+    if (scheme_is_tls(c->scheme) && c->ca_pem && c->ca_pem[0])
+        m->broker.verification.certificate = c->ca_pem;
+    if (c->user[0])
+        m->credentials.username = c->user;
+    if (c->pass[0])
+        m->credentials.authentication.password = c->pass;
+    m->credentials.client_id = c->client_id[0] ? c->client_id : NULL;
+    m->session.keepalive = c->keepalive;
+    m->network.reconnect_timeout_ms = 10000;
+}
+
+static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    esp_mqtt_event_handle_t e = data;
+
+    switch ((esp_mqtt_event_id_t)id) {
+    case MQTT_EVENT_CONNECTED:
+        ESP_LOGW(TAG, "MQTT connected to %s", s_uri);
+        esp_mqtt_client_publish(s_mqtt, s_status_topic, "online", 0, 1, 1);
+        xEventGroupSetBits(s_ev, BIT_MQTT_UP);
+        if (s_pub_task)
+            xTaskNotifyGive(s_pub_task);
+        break;
+    case MQTT_EVENT_DISCONNECTED:
+        if (xEventGroupGetBits(s_ev) & BIT_MQTT_UP)
+            ESP_LOGW(TAG, "MQTT disconnected");
+        xEventGroupClearBits(s_ev, BIT_MQTT_UP);
+        break;
+    case MQTT_EVENT_PUBLISHED:
+        s_last_acked = e->msg_id;
+        xSemaphoreGive(s_puback);
+        break;
+    case MQTT_EVENT_ERROR:
+        if (e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED)
+            ESP_LOGW(TAG, "MQTT broker refused the connection: code %d",
+                     e->error_handle->connect_return_code);
+        break;
+    default:
+        break;
+    }
+}
+
+static void mqtt_start(void)
+{
+    static esp_mqtt_client_config_t m;
+
+    if (s_mqtt || !g_cfg.host[0])
+        return;
+    build_uri(&g_cfg, s_uri, sizeof s_uri);
+    snprintf(s_status_topic, sizeof s_status_topic, "%s/gateway/%s/status", g_cfg.topic,
+             gateway_id());
+    fill_mqtt_cfg(&g_cfg, s_uri, &m);
+    m.session.last_will.topic = s_status_topic;
+    m.session.last_will.msg = "offline";
+    m.session.last_will.qos = 1;
+    m.session.last_will.retain = 1;
+    s_mqtt = esp_mqtt_client_init(&m);
+    if (!s_mqtt) {
+        ESP_LOGE(TAG, "MQTT client could not be created");
+        return;
+    }
+    esp_mqtt_client_register_event(s_mqtt, ESP_EVENT_ANY_ID, mqtt_event, NULL);
+    esp_mqtt_client_start(s_mqtt);
+}
+
+/* ---------- Wi-Fi ---------- */
+
+static const char *wifi_reason(int r)
+{
+    switch (r) {
+    case WIFI_REASON_NO_AP_FOUND: return "network not found";
+    case WIFI_REASON_AUTH_FAIL: return "authentication failed";
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT: return "wrong password?";
+    case WIFI_REASON_ASSOC_FAIL: return "association failed";
+    case WIFI_REASON_BEACON_TIMEOUT: return "signal lost";
+    default: return "disconnected";
+    }
+}
+
+static void sta_config_apply(const struct config *c)
+{
+    wifi_config_t w = {0};
+    /* Wi-Fi fields are fixed-size and need not end in a zero byte. */
+    memcpy(w.sta.ssid, c->wifi_ssid, strnlen(c->wifi_ssid, sizeof w.sta.ssid));
+    memcpy(w.sta.password, c->wifi_pass, strnlen(c->wifi_pass, sizeof w.sta.password));
+    w.sta.threshold.authmode = c->wifi_pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
+    w.sta.pmf_cfg.capable = true;
+    esp_wifi_set_config(WIFI_IF_STA, &w);
+}
+
+static void retry_cb(void *arg)
+{
+    if (!s_testing && g_cfg.configured && g_cfg.wifi_ssid[0])
+        esp_wifi_connect();
+}
+
+static void on_time_sync(struct timeval *tv) { clock_set_from_system(); }
+
+static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        if (g_cfg.configured && g_cfg.wifi_ssid[0])
+            esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        wifi_event_sta_disconnected_t *d = data;
+        bool was_up = xEventGroupGetBits(s_ev) & BIT_GOT_IP;
+        s_last_reason = d->reason;
+        xEventGroupClearBits(s_ev, BIT_GOT_IP);
+        xEventGroupSetBits(s_ev, BIT_STA_FAIL);
+        if (s_testing)
+            return;
+        if (was_up)
+            ESP_LOGW(TAG, "Wi-Fi lost: %s (%d)", wifi_reason(d->reason), d->reason);
+        esp_timer_stop(s_retry_timer);
+        esp_timer_start_once(s_retry_timer, (uint64_t)s_backoff_s * 1000000);
+        if (s_backoff_s < 60)
+            s_backoff_s *= 2;
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        ip_event_got_ip_t *e = data;
+        xEventGroupSetBits(s_ev, BIT_GOT_IP);
+        s_backoff_s = 2;
+        if (s_testing)
+            return;
+        ESP_LOGW(TAG, "Wi-Fi connected to %s, address " IPSTR, g_cfg.wifi_ssid,
+                 IP2STR(&e->ip_info.ip));
+        if (!s_sntp_started && g_cfg.ntp[0]) {
+            esp_sntp_config_t sc = ESP_NETIF_SNTP_DEFAULT_CONFIG(g_cfg.ntp);
+            sc.sync_cb = on_time_sync;
+            if (esp_netif_sntp_init(&sc) == ESP_OK)
+                s_sntp_started = true;
+        }
+        mqtt_start();
+    }
+}
+
+void net_ap(bool on, const char *ssid)
+{
+    if (on) {
+        wifi_config_t ap = {0};
+        ap.ap.ssid_len = (uint8_t)strnlen(ssid, sizeof ap.ap.ssid);
+        memcpy(ap.ap.ssid, ssid, ap.ap.ssid_len);
+        ap.ap.channel = 1; /* follows the station's channel when it is connected */
+        ap.ap.authmode = WIFI_AUTH_OPEN;
+        ap.ap.max_connection = 4;
+        esp_wifi_set_mode(WIFI_MODE_APSTA);
+        esp_wifi_set_config(WIFI_IF_AP, &ap);
+    } else {
+        esp_wifi_set_mode(WIFI_MODE_STA);
+    }
+}
+
+char *net_scan_json(void)
+{
+    uint16_t n = 20;
+    wifi_ap_record_t *recs = calloc(n, sizeof *recs);
+    size_t cap = 64 + (size_t)n * 96;
+    char *out = malloc(cap);
+    size_t o = 0;
+
+    if (!recs || !out) {
+        free(recs);
+        free(out);
+        return NULL;
+    }
+    o += snprintf(out + o, cap - o, "[");
+    if (esp_wifi_scan_start(NULL, true) == ESP_OK && esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
+        int listed = 0;
+        for (int i = 0; i < n; i++) {
+            const char *ssid = (const char *)recs[i].ssid;
+            bool dup = !ssid[0];
+            for (int j = 0; j < i && !dup; j++)
+                dup = strcmp(ssid, (const char *)recs[j].ssid) == 0;
+            if (dup)
+                continue;
+            o += snprintf(out + o, cap - o, "%s{\"ssid\":\"", listed++ ? "," : "");
+            for (const char *p = ssid; *p && o + 8 < cap; p++) {
+                if (*p == '"' || *p == '\\')
+                    out[o++] = '\\';
+                if ((unsigned char)*p >= 0x20)
+                    out[o++] = *p;
+            }
+            o += snprintf(out + o, cap - o, "\",\"rssi\":%d,\"secure\":%s}", recs[i].rssi,
+                          recs[i].authmode == WIFI_AUTH_OPEN ? "false" : "true");
+        }
+    }
+    snprintf(out + o, cap - o, "]");
+    free(recs);
+    return out;
+}
+
+/* ---------- testing settings ---------- */
+
+static volatile int s_test_code;
+static char s_test_detail[48];
+
+static void test_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    esp_mqtt_event_handle_t e = data;
+    if (id == MQTT_EVENT_CONNECTED) {
+        xEventGroupSetBits(s_ev, BIT_TEST_UP);
+    } else if (id == MQTT_EVENT_ERROR) {
+        if (e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+            s_test_code = e->error_handle->connect_return_code;
+        } else if (e->error_handle->esp_tls_last_esp_err) {
+            snprintf(s_test_detail, sizeof s_test_detail, "%s",
+                     esp_err_to_name(e->error_handle->esp_tls_last_esp_err));
+        } else if (e->error_handle->esp_transport_sock_errno) {
+            snprintf(s_test_detail, sizeof s_test_detail, "socket error %d",
+                     e->error_handle->esp_transport_sock_errno);
+        }
+        xEventGroupSetBits(s_ev, BIT_TEST_FAIL);
+    } else if (id == MQTT_EVENT_DISCONNECTED) {
+        xEventGroupSetBits(s_ev, BIT_TEST_FAIL);
+    }
+}
+
+bool net_test(const struct config *c, char *msg, size_t n)
+{
+    bool ok = false;
+    EventBits_t b;
+
+    s_testing = true;
+    esp_timer_stop(s_retry_timer);
+    xEventGroupClearBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL);
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    xEventGroupClearBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL);
+    sta_config_apply(c);
+    esp_wifi_connect();
+    b = xEventGroupWaitBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL, pdFALSE, pdFALSE,
+                            pdMS_TO_TICKS(20000));
+    if (!(b & BIT_GOT_IP)) {
+        snprintf(msg, n, "Wi-Fi: could not join \"%s\" (%s)", c->wifi_ssid,
+                 (b & BIT_STA_FAIL) ? wifi_reason(s_last_reason) : "timed out");
+        goto restore;
+    }
+    if (!c->host[0]) {
+        snprintf(msg, n, "Wi-Fi joined. No MQTT server is set.");
+        ok = true;
+        goto restore;
+    }
+
+    char uri[sizeof s_uri];
+    esp_mqtt_client_config_t m;
+    build_uri(c, uri, sizeof uri);
+    fill_mqtt_cfg(c, uri, &m);
+    m.network.disable_auto_reconnect = true;
+    m.credentials.client_id = NULL; /* a different id, so the running client stays connected */
+    s_test_code = 0;
+    s_test_detail[0] = '\0';
+    xEventGroupClearBits(s_ev, BIT_TEST_UP | BIT_TEST_FAIL);
+    esp_mqtt_client_handle_t t = esp_mqtt_client_init(&m);
+    if (!t) {
+        snprintf(msg, n, "Wi-Fi joined. MQTT settings not accepted.");
+        goto restore;
+    }
+    esp_mqtt_client_register_event(t, ESP_EVENT_ANY_ID, test_event, NULL);
+    esp_mqtt_client_start(t);
+    b = xEventGroupWaitBits(s_ev, BIT_TEST_UP | BIT_TEST_FAIL, pdFALSE, pdFALSE,
+                            pdMS_TO_TICKS(15000));
+    if (b & BIT_TEST_UP) {
+        snprintf(msg, n, "Wi-Fi joined and %s accepted the connection.", uri);
+        ok = true;
+    } else if (s_test_code) {
+        static const char *codes[] = {"", "unacceptable protocol version", "client ID rejected",
+                                      "server unavailable", "bad username or password",
+                                      "not authorized"};
+        snprintf(msg, n, "Wi-Fi joined. %s refused the connection: %s.", uri,
+                 s_test_code < 6 ? codes[s_test_code] : "refused");
+    } else {
+        snprintf(msg, n, "Wi-Fi joined. Could not connect to %s%s%s.", uri,
+                 s_test_detail[0] ? ": " : "", s_test_detail);
+    }
+    esp_mqtt_client_stop(t);
+    esp_mqtt_client_destroy(t);
+
+restore:
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    s_testing = false;
+    if (g_cfg.configured && g_cfg.wifi_ssid[0]) {
+        sta_config_apply(&g_cfg);
+        esp_wifi_connect();
+    }
+    return ok;
+}
+
+/* ---------- start ---------- */
+
+void net_init(void)
+{
+    s_ev = xEventGroupCreate();
+    s_lock = xSemaphoreCreateMutex();
+    s_puback = xSemaphoreCreateBinary();
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    s_sta = esp_netif_create_default_wifi_sta();
+    s_ap = esp_netif_create_default_wifi_ap();
+
+    wifi_init_config_t wc = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&wc));
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL);
+    esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL);
+    const esp_timer_create_args_t ta = {.callback = retry_cb, .name = "wifi_retry"};
+    esp_timer_create(&ta, &s_retry_timer);
+
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    if (g_cfg.configured)
+        sta_config_apply(&g_cfg);
+    ESP_ERROR_CHECK(esp_wifi_start());
+    xTaskCreate(publisher_task, "mqtt_out", 4096, NULL, 2, &s_pub_task);
+}

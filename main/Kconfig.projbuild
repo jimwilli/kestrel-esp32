@@ -12,7 +12,7 @@ menu "Kestrel DROP watcher"
     endchoice
 
     config KESTREL_REPORT_INTERVAL_S
-        int "Seconds of readings collected into each console report"
+        int "Default seconds of readings in each report (the setup page can change it)"
         range 5 3600
         default 60
 
@@ -30,11 +30,17 @@ menu "Kestrel DROP watcher"
             is heard advertising again.
 
     config KESTREL_MAX_DEVICES
-        int "DROPs remembered"
-        range 1 32
-        default 16
+        int "DROPs watched"
+        range 1 8
+        default 4
         help
             Devices that are watched, being retried or waiting to be heard
-            again. At most BT_NIMBLE_MAX_CONNECTIONS can be connected at once.
+            again. Keep BT_NIMBLE_MAX_CONNECTIONS at least this large.
+
+    config KESTREL_SETUP_BUTTON_GPIO
+        int "GPIO of the setup button (held 3 s; active low)"
+        range 0 48
+        default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32H2
+        default 0
 
 endmenu

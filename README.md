@@ -1,60 +1,136 @@
 # kestrel-esp32
 
-ESP32 firmware that watches every Kestrel DROP in range (D1, D2, D3,
-D3 Fire, D2 Ag, D1 Probe) over Bluetooth LE and prints their readings to the
-serial console.
+ESP32 firmware that watches up to four Kestrel DROPs (D1, D2, D3, D3 Fire,
+D2 Ag, D1 Probe) over Bluetooth LE and sends their readings to an MQTT
+broker as CBOR, over Wi-Fi.
 
-* It scans continuously. Each DROP it hears is connected and subscribed to,
-  and DROPs heard later are added alongside the ones already watched (up to
-  8 connected at once).
-* Readings and events are collected for 60 seconds, then printed together
-  as one line of JSON. Once the clock is set, windows end on whole UTC
-  minutes. Formatted for reading here:
+## What it does
 
-      {"window_start": "2026-12-21T01:02:00Z", "window_end": "2026-12-21T01:03:00Z",
-       "messages": [
-        {"time": "2026-12-21T01:02:05Z", "type": "reading", "device": "D3 - 3204547",
-         "address": "DF:E3:40:FC:06:1C",
-         "readings": {"dry_bulb": {"value": 24.5, "unit": "°C"},
-                      "relative_humidity": {"value": 45.0, "unit": "%"}, ...}},
-        {"time": "2026-12-21T01:02:17Z", "type": "missed", "device": "D3 - 3204547",
-         "address": "DF:E3:40:FC:06:1C",
-         "message": "missed reading: disconnected at ... (signal lost); last reading ..."},
-        ...]}
+* It scans continuously and connects to each DROP it hears, up to four.
+* Readings and events are collected for a report window (60 s by default).
+  At the end of each window it publishes one CBOR message per DROP, and
+  optionally prints the whole window as one line of JSON on the USB console.
+  Once the clock is set, windows end on whole multiples of the window in UTC.
+* If a DROP disconnects, or stops sending readings for three update
+  intervals, a *missed* event takes the place of the first reading that does
+  not arrive. The firmware then tries to reconnect every 5 minutes for
+  3 hours, recording each attempt and its result. After 3 hours it stops
+  trying until the DROP is heard advertising again.
+* Time comes from NTP once Wi-Fi is up; until then, from the first DROP's
+  clock over LiNK; before either, times are counted from boot.
+* Messages wait in RAM (up to 32 KB, oldest dropped first) while the broker
+  cannot be reached. With QoS 1 a message is removed only once the broker
+  acknowledges it.
 
-  A reading that the device marks as not valid has `"value": null`. If a
-  window holds more than 40 KB of messages, the rest are counted in
-  `"dropped"`.
+## Setup
 
-* If a device disconnects, or stops sending readings for three update
-  intervals, a `missed` message takes the place of the first reading that
-  does not arrive. The firmware then tries to reconnect every 5 minutes for
-  3 hours, with a `reconnect_attempt` message for each attempt and a
-  `reconnected` or `reconnect_failed` message for its result.
-* After 3 hours it stops trying (`gave_up`). If the device is later heard
-  advertising, it reconnects (`heard_again`) and readings resume.
-* Other message types: `start`, `found`, `watching`, `connect_failed`,
-  `clock`, `table_full`.
-* Time stamps are UTC, taken from the first DROP's clock over the LiNK
-  protocol. Before that, times show time since boot (`boot+00:00:12`).
+On first start, or when the BOOT button is held for 3 seconds while the
+board runs, the gateway opens an **open** Wi-Fi network named
+`Kestrel-Setup-xxxx` (the last four hex digits of its MAC address). Join it:
+a phone shows the setup page by itself, or open `http://192.168.4.1/`.
+The network closes 10 minutes after the page was last used. DROP watching
+carries on meanwhile. Anything typed on the page crosses an open network, so
+use setup mode only when nobody untrusted is nearby.
 
-Settings (`idf.py menuconfig` → *Kestrel DROP watcher*): units (metric with
-altitude in feet, metric, or US), the report interval, the retry interval
-and the retry window.
+The page sets:
+
+* Wi-Fi network (with a scan) and password
+* MQTT protocol (`ws`, `wss`, `mqtt`, `mqtts`), host, port, WebSocket path,
+  username, password, client ID, topic prefix, QoS (0 or 1), keep-alive,
+  and the CA certificate (PEM) used to check the server for `wss`/`mqtts`
+* NTP server, report interval, and whether to print JSON on the console
+
+**Test** tries the settings (joins the network and connects to the broker)
+and shows the result. **Save and restart** stores them in NVS and restarts.
+Saved passwords are never shown; leave a password blank to keep it.
+
+## MQTT topics
+
+* `<prefix>/<DROP serial>`: one CBOR message per DROP per window (below).
+* `<prefix>/gateway/<gateway id>/status`: `online` when connected; the broker
+  publishes `offline` (last will) if the gateway disappears. Retained.
+
+The gateway id is the twelve hex digits of the ESP32's Wi-Fi MAC address.
+
+## CBOR message
+
+A map with small integer keys:
+
+| Key | Contents |
+|---|---|
+| 0 | format version (1) |
+| 1 | window start, Unix seconds (UTC) |
+| 8 | window start, seconds since boot (instead of 1, if the clock is not set) |
+| 2 | window length, seconds |
+| 3 | DROP model code (550 D1, 551 D2, 552 D3, 553 D3 Fire, 554 D2 Ag, 555 D1 Probe) |
+| 4 | gateway id |
+| 9 | DROP name, e.g. `D3 - 3204547` |
+| 5 | measurement ids, one per column, e.g. `[1, 2, 3, 4, 7, 10]` |
+| 6 | readings: rows of `[offset s, value, value, ...]`; `null` where a reading is not valid |
+| 7 | events: rows of `[offset s, code, args...]` (below) |
+| 10 | messages dropped for lack of memory (only if any) |
+
+Offsets are seconds from the window start (negative for times before it).
+Values are the raw integers the DROP sends; divide by the scale:
+
+| Id | Measurement | Unit | Scale |
+|---|---|---|---|
+| 1 | Temperature | °C | 100 |
+| 2 | Relative humidity | % | 100 |
+| 3 | Heat stress index | °C | 100 |
+| 4 | Dew point | °C | 100 |
+| 5 | Wet bulb temperature | °C | 100 |
+| 6 | Delta T | °C | 100 |
+| 7 | Station pressure | hPa | 10 |
+| 8 | Barometric pressure | hPa | 10 |
+| 9 | Pressure trend | hPa | 10 |
+| 10 | Density altitude | m | 10 |
+| 11 | Humidity ratio | g/kg | 100 |
+| 12 | Moisture content | g/kg | 100 |
+| 13 | Relative air density | % | 100 |
+| 14 | Temperature humidity index (NRC) | | 100 |
+| 15 | Temperature humidity index (Yousef) | | 100 |
+
+Events:
+
+| Code | Event | Args |
+|---|---|---|
+| 3 | found: new DROP heard, connecting | |
+| 4 | watching | measurements, update interval s |
+| 5 | connect failed | reason |
+| 6 | missed reading | reason, offset when lost, offset of last reading (or null) |
+| 7 | reconnect attempt | attempt, of |
+| 8 | reconnect failed | attempt (0: on hearing it), of, reason |
+| 9 | reconnected | attempt (0: on hearing it), of, seconds away |
+| 10 | gave up | attempts, window s |
+| 11 | heard again: connecting | |
+| 12 | clock set | source (0 DROP, 1 NTP), Unix time |
+
+Reasons 0-255 are Bluetooth HCI error codes (8: signal lost, 19: closed by
+the device, 21: device powered off, 22: closed by the gateway, 62: could not
+connect). Others: 256 not found, 257 no readings, 258 setup failed, 259 all
+connections in use, 260 other error.
 
 ## Build and flash
 
-ESP-IDF v6.1. Any ESP32 with Bluetooth LE (ESP32, -S3, -C3, -C5, -C6, -H2;
-not the ESP32-S2).
+ESP-IDF v6.1. Any ESP32 with Bluetooth LE and Wi-Fi (ESP32, -S3, -C3, -C5,
+-C6), 4 MB flash.
 
-    idf.py set-target esp32        # or esp32s3, esp32c3, ...
+    idf.py set-target esp32c3
     idf.py build
-    idf.py -p /dev/ttyUSB0 flash monitor
+    idf.py -p /dev/ttyACM0 flash monitor
+
+`idf.py menuconfig` → *Kestrel DROP watcher*: console units, default report
+interval, retry interval and window, the setup button's GPIO (9 on C3).
 
 ## Layout
 
     main/watch.c        scanning, connections, reconnect schedule
-    main/report.c       60-second JSON reports and time stamps
+    main/report.c       report windows: CBOR for MQTT, JSON for the console
+    main/net.c          Wi-Fi, NTP, MQTT and its send queue
+    main/setup.c        setup access point, settings page, setup button
+    main/config.c       settings in NVS
+    main/cbor.c         CBOR encoder
     components/kestrel  LiNK framing, checksum and DROP profile (shared with
                         jimwilli/kestrel)
 

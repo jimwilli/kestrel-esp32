@@ -1,5 +1,6 @@
 #include "report.h"
 
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -7,29 +8,59 @@
 #include <sys/time.h>
 #include <time.h>
 
+#include "cbor.h"
+#include "config.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "kestrel/units.h"
+#include "net.h"
 #include "sdkconfig.h"
-
-#define S_US 1000000LL
-#define WINDOW_US ((int64_t)CONFIG_KESTREL_REPORT_INTERVAL_S * S_US)
-#define BODY_MAX (40 * 1024) /* bytes of messages kept for one window */
-#define BODY_STEP 4096
 
 static const char *TAG = "report";
 
+#define S_US 1000000LL
+#define SLOTS CONFIG_KESTREL_MAX_DEVICES
+#define MAX_MEAS 15
+#define MAX_ROWS 200 /* per device per window */
+#define MAX_EVENTS 64
+#define CBOR_VERSION 1
+
 /* ---------- clock ---------- */
 
+static portMUX_TYPE s_clock_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_clock_set;
-static int64_t s_offset_us; /* Unix time (us) minus esp_timer time */
+static int64_t s_offset_us;      /* Unix time (us) minus esp_timer time */
+static volatile bool s_ntp_synced; /* set by the SNTP callback, handled in report_tick() */
 
-static void window_align(void);
+static int64_t window_us(void) { return (int64_t)g_cfg.report_s * S_US; }
 
 bool clock_is_set(void) { return s_clock_set; }
+
+static int64_t offset(void)
+{
+    int64_t o;
+    portENTER_CRITICAL(&s_clock_lock);
+    o = s_offset_us;
+    portEXIT_CRITICAL(&s_clock_lock);
+    return o;
+}
+
+static void set_offset_from_system(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    int64_t o = (int64_t)tv.tv_sec * S_US + tv.tv_usec - esp_timer_get_time();
+    portENTER_CRITICAL(&s_clock_lock);
+    s_offset_us = o;
+    s_clock_set = true;
+    portEXIT_CRITICAL(&s_clock_lock);
+}
+
+static void window_align(void);
 
 void clock_set_utc(const struct kl_datetime *dt)
 {
@@ -37,144 +68,386 @@ void clock_set_utc(const struct kl_datetime *dt)
         .tm_year = dt->year - 1900, .tm_mon = dt->month - 1, .tm_mday = dt->day,
         .tm_hour = dt->hour, .tm_min = dt->minute, .tm_sec = dt->second,
     };
-    time_t t = mktime(&tm); /* TZ is UTC (set in app_main) */
-    struct timeval tv = {.tv_sec = t};
+    struct timeval tv = {.tv_sec = mktime(&tm)}; /* TZ is UTC (set in app_main) */
 
     settimeofday(&tv, NULL);
-    s_offset_us = (int64_t)t * S_US - esp_timer_get_time();
-    s_clock_set = true;
+    set_offset_from_system();
     window_align();
 }
 
-void format_ts(int64_t mono_us, char out[TS_LEN])
+void clock_set_from_system(void)
+{
+    set_offset_from_system();
+    s_ntp_synced = true;
+}
+
+void format_ts(int64_t mono, char out[TS_LEN])
 {
     if (s_clock_set) {
-        time_t t = (time_t)((mono_us + s_offset_us + S_US / 2) / S_US);
+        time_t t = (time_t)((mono + offset() + S_US / 2) / S_US);
         struct tm tm;
         gmtime_r(&t, &tm);
         strftime(out, TS_LEN, "%Y-%m-%dT%H:%M:%SZ", &tm);
     } else {
-        int64_t s = (mono_us + S_US / 2) / S_US;
+        int64_t s = (mono + S_US / 2) / S_US;
         snprintf(out, TS_LEN, "boot+%02d:%02d:%02d", (int)(s / 3600), (int)(s / 60 % 60),
                  (int)(s % 60));
     }
 }
 
+const char *reason_text(int r, char *buf, size_t n)
+{
+    switch (r) {
+    case 0x08: return "signal lost";
+    case 0x13: return "closed by the device";
+    case 0x15: return "device powered off";
+    case 0x16: return "closed by the ESP32";
+    case 0x22: return "link layer timeout";
+    case 0x3E: return "connection could not be established";
+    case REASON_NOT_FOUND: return "not found";
+    case REASON_NO_READINGS: return "no readings";
+    case REASON_SETUP: return "setup failed";
+    case REASON_NO_CONNECTION: return "all connections in use";
+    case REASON_ERROR: return "error";
+    }
+    snprintf(buf, n, "error 0x%x", r);
+    return buf;
+}
+
+static void fmt_duration(int64_t s, char *out, size_t n)
+{
+    if (s % 3600 == 0 && s)
+        snprintf(out, n, "%d h", (int)(s / 3600));
+    else if (s >= 3600)
+        snprintf(out, n, "%d h %d min", (int)(s / 3600), (int)(s / 60 % 60));
+    else if (s % 60 == 0 && s)
+        snprintf(out, n, "%d min", (int)(s / 60));
+    else
+        snprintf(out, n, "%d s", (int)s);
+}
+
 /* ---------- the window being collected ---------- */
 
-struct window {
-    char head[96]; /* {"window_start":...,"messages":[ */
-    char tail[48]; /* ],"dropped":N} */
-    char *body;    /* messages, comma separated */
-    size_t len;
+struct row {
+    int64_t t;
+    uint16_t valid; /* bit per column */
+    int16_t v[MAX_MEAS];
 };
 
-static char *s_body;
-static size_t s_len, s_cap;
-static unsigned s_count, s_dropped;
-static int64_t s_start, s_end; /* esp_timer times */
+struct event {
+    int64_t t;
+    uint32_t seq;
+    uint8_t code;
+    int64_t a, b, c;
+};
+
+struct wdev {
+    bool used;
+    char name[KL_DROP_NAME_MAX + 1], address[18], serial[24];
+    uint16_t model;
+    int ncols;
+    uint16_t ids[MAX_MEAS];
+    struct row *rows;
+    int nrows;
+    struct event *evs;
+    int nevs;
+    uint32_t *row_seq;
+    unsigned dropped;
+};
+
+static struct wdev s_w[SLOTS];
+static struct event s_gev[16]; /* gateway events */
+static int s_ngev;
+static uint32_t s_seq;
+static int64_t s_start, s_end;
 static QueueHandle_t s_printq;
 
 static void window_align(void)
 {
     if (s_clock_set) {
-        /* End on the next whole multiple of the window in UTC (whole minutes). */
-        int64_t wall = esp_timer_get_time() + s_offset_us;
-        s_end = (wall / WINDOW_US + 1) * WINDOW_US - s_offset_us;
+        /* End on the next whole multiple of the window in UTC. */
+        int64_t o = offset(), wall = esp_timer_get_time() + o;
+        s_end = (wall / window_us() + 1) * window_us() - o;
     } else {
-        s_end = s_start + WINDOW_US;
+        s_end = s_start + window_us();
     }
 }
 
-static bool reserve(size_t more)
+static struct wdev *wdev_for(const struct report_dev *d)
 {
-    if (s_len + more + 1 <= s_cap)
-        return true;
-    size_t cap = s_cap;
-    while (s_len + more + 1 > cap)
-        cap += BODY_STEP;
-    if (cap > BODY_MAX)
-        return false;
-    char *b = realloc(s_body, cap);
-    if (!b)
-        return false;
-    s_body = b;
-    s_cap = cap;
-    return true;
+    if (d->slot < 0 || d->slot >= SLOTS)
+        return NULL;
+    struct wdev *w = &s_w[d->slot];
+    if (!w->used) {
+        memset(w, 0, sizeof *w);
+        w->used = true;
+    }
+    snprintf(w->name, sizeof w->name, "%s", d->name ? d->name : "");
+    snprintf(w->address, sizeof w->address, "%s", d->address ? d->address : "");
+    snprintf(w->serial, sizeof w->serial, "%s", d->serial ? d->serial : "");
+    w->model = d->model;
+    return w;
 }
 
-/* Append a complete message (a JSON object) to the window. */
-static void add_message(const char *json, size_t n)
+void report_event(int64_t t, const struct report_dev *d, enum ev_code code, int64_t a, int64_t b,
+                  int64_t c)
 {
-    if (!reserve(n + 1)) {
-        s_dropped++;
+    struct event e = {.t = t, .seq = s_seq++, .code = (uint8_t)code, .a = a, .b = b, .c = c};
+    struct wdev *w = d ? wdev_for(d) : NULL;
+
+    if (!w) {
+        if (s_ngev < (int)(sizeof s_gev / sizeof s_gev[0]))
+            s_gev[s_ngev++] = e;
         return;
     }
-    if (s_count++)
-        s_body[s_len++] = ',';
-    memcpy(s_body + s_len, json, n);
-    s_len += n;
-    s_body[s_len] = '\0';
+    if (w->nevs >= MAX_EVENTS) {
+        w->dropped++;
+        return;
+    }
+    if (!w->evs && !(w->evs = malloc(MAX_EVENTS * sizeof *w->evs))) {
+        w->dropped++;
+        return;
+    }
+    w->evs[w->nevs++] = e;
 }
 
-/* JSON string (with quotes) for s, or null. Returns the length written. */
-static size_t json_str(char *out, size_t n, const char *s)
+static int column(struct wdev *w, uint16_t id)
 {
-    size_t o = 0;
+    for (int i = 0; i < w->ncols; i++)
+        if (w->ids[i] == id)
+            return i;
+    if (w->ncols >= MAX_MEAS)
+        return -1;
+    /* Keep columns in id order. Columns only grow, so rows stay valid if
+     * the new one goes last; insert in order only while there are no rows. */
+    int at = w->ncols;
+    if (w->nrows == 0)
+        while (at > 0 && w->ids[at - 1] > id) {
+            w->ids[at] = w->ids[at - 1];
+            at--;
+        }
+    w->ids[at] = id;
+    w->ncols++;
+    return at;
+}
 
-    if (!s)
-        return (size_t)snprintf(out, n, "null");
-    if (o < n)
-        out[o++] = '"';
-    for (; *s && o + 7 < n; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            out[o++] = '\\';
-            out[o++] = (char)c;
-        } else if (c < 0x20) {
-            o += (size_t)snprintf(out + o, n - o, "\\u%04x", c);
-        } else {
-            out[o++] = (char)c;
+void report_reading(int64_t t, const struct report_dev *d, const struct kl_measurement *m,
+                    const bool *have, int n)
+{
+    struct wdev *w = wdev_for(d);
+    if (!w)
+        return;
+    if (w->nrows >= MAX_ROWS) {
+        w->dropped++;
+        return;
+    }
+    if (!w->rows) {
+        w->rows = malloc(MAX_ROWS * sizeof *w->rows);
+        w->row_seq = malloc(MAX_ROWS * sizeof *w->row_seq);
+        if (!w->rows || !w->row_seq) {
+            free(w->rows);
+            free(w->row_seq);
+            w->rows = NULL;
+            w->row_seq = NULL;
+            w->dropped++;
+            return;
         }
     }
-    if (o < n)
-        out[o++] = '"';
-    out[o < n ? o : n - 1] = '\0';
-    return o;
+    /* Columns first (they may be reordered while there are no rows). */
+    const unsigned need = KL_MEAS_EXISTS | KL_MEAS_ENABLED;
+    for (int i = 0; i < n; i++)
+        if (have[i] && m[i].def && (m[i].status & need) == need)
+            column(w, m[i].id);
+
+    struct row *r = &w->rows[w->nrows];
+    memset(r, 0, sizeof *r);
+    r->t = t;
+    for (int i = 0; i < n; i++) {
+        if (!have[i] || !m[i].def || (m[i].status & need) != need ||
+            !(m[i].status & KL_MEAS_VALID))
+            continue;
+        int col = column(w, m[i].id);
+        if (col < 0)
+            continue;
+        double raw = round(m[i].value * m[i].def->divisor);
+        if (raw < INT16_MIN || raw > INT16_MAX)
+            continue;
+        r->v[col] = (int16_t)raw;
+        r->valid |= (uint16_t)(1u << col);
+    }
+    w->row_seq[w->nrows] = s_seq++;
+    w->nrows++;
 }
 
-static size_t message_head(char *out, size_t n, int64_t mono, const char *type,
-                           const char *device, const char *address)
+static void wdev_reset(struct wdev *w)
 {
-    char ts[TS_LEN];
-    size_t o;
-
-    format_ts(mono, ts);
-    o = (size_t)snprintf(out, n, "{\"time\":\"%s\",\"type\":\"%s\",\"device\":", ts, type);
-    o += json_str(out + o, n - o, device);
-    o += (size_t)snprintf(out + o, n - o, ",\"address\":");
-    o += json_str(out + o, n - o, address);
-    return o;
+    free(w->rows);
+    free(w->row_seq);
+    free(w->evs);
+    memset(w, 0, sizeof *w);
 }
 
-void report_event(int64_t mono, const char *device, const char *address, const char *type,
-                  const char *fmt, ...)
+/* ---------- CBOR ---------- */
+
+/* Seconds from the window start, rounded (negative for earlier times). */
+static int64_t off_s(int64_t t) { return llround((double)(t - s_start) / S_US); }
+
+static int event_nargs(uint8_t code)
 {
-    char text[200], json[400];
-    size_t o;
+    switch (code) {
+    case EV_START: case EV_MISSED: case EV_RECONNECT_FAILED: case EV_RECONNECTED: return 3;
+    case EV_WATCHING: case EV_RECONNECT_ATTEMPT: case EV_GAVE_UP: case EV_CLOCK: return 2;
+    case EV_TABLE_FULL: case EV_CONNECT_FAILED: return 1;
+    default: return 0;
+    }
+}
+
+static void encode_device(struct cbor *c, const struct wdev *w)
+{
+    bool clock = s_clock_set;
+    int keys = 8 + (w->name[0] ? 1 : 0) + (w->dropped ? 1 : 0);
+
+    cbor_map(c, keys);
+    cbor_uint(c, 0);
+    cbor_uint(c, CBOR_VERSION);
+    if (clock) {
+        cbor_uint(c, 1); /* window start, Unix seconds */
+        cbor_int(c, (s_start + offset() + S_US / 2) / S_US);
+    } else {
+        cbor_uint(c, 8); /* window start, seconds since boot */
+        cbor_int(c, (s_start + S_US / 2) / S_US);
+    }
+    cbor_uint(c, 2);
+    cbor_uint(c, (uint64_t)((s_end - s_start + S_US / 2) / S_US));
+    cbor_uint(c, 3);
+    cbor_uint(c, w->model);
+    cbor_uint(c, 4);
+    cbor_text(c, gateway_id());
+    if (w->name[0]) {
+        cbor_uint(c, 9);
+        cbor_text(c, w->name);
+    }
+    cbor_uint(c, 5);
+    cbor_array(c, w->ncols);
+    for (int i = 0; i < w->ncols; i++)
+        cbor_uint(c, w->ids[i]);
+    cbor_uint(c, 6);
+    cbor_array(c, w->nrows);
+    for (int r = 0; r < w->nrows; r++) {
+        const struct row *row = &w->rows[r];
+        cbor_array(c, 1 + w->ncols);
+        cbor_int(c, off_s(row->t));
+        for (int i = 0; i < w->ncols; i++) {
+            if (row->valid & (1u << i))
+                cbor_int(c, row->v[i]);
+            else
+                cbor_null(c);
+        }
+    }
+    cbor_uint(c, 7);
+    cbor_array(c, w->nevs);
+    for (int i = 0; i < w->nevs; i++) {
+        const struct event *e = &w->evs[i];
+        int nargs = event_nargs(e->code);
+        cbor_array(c, 2 + nargs);
+        cbor_int(c, off_s(e->t));
+        cbor_uint(c, e->code);
+        if (e->code == EV_MISSED) {
+            cbor_int(c, e->a);
+            cbor_int(c, off_s(e->b));
+            if (e->c)
+                cbor_int(c, off_s(e->c));
+            else
+                cbor_null(c);
+            continue;
+        }
+        const int64_t args[3] = {e->a, e->b, e->c};
+        for (int k = 0; k < nargs; k++)
+            cbor_int(c, args[k]);
+    }
+    if (w->dropped) {
+        cbor_uint(c, 10);
+        cbor_uint(c, w->dropped);
+    }
+}
+
+static void publish_device(const struct wdev *w)
+{
+    size_t cap = 64 + 64 + (size_t)w->ncols * 3 + (size_t)w->nrows * (4 + w->ncols * 3) +
+                 (size_t)w->nevs * 24;
+    uint8_t *buf = malloc(cap);
+    struct cbor c;
+    char topic[CFG_STR + 32];
+
+    if (!buf) {
+        ESP_LOGW(TAG, "no memory for a report");
+        return;
+    }
+    cbor_init(&c, buf, cap);
+    encode_device(&c, w);
+    if (c.overflow) {
+        ESP_LOGE(TAG, "report did not fit in %u bytes", (unsigned)cap);
+    } else {
+        snprintf(topic, sizeof topic, "%s/%s", g_cfg.topic,
+                 w->serial[0] ? w->serial : w->address);
+        net_publish(topic, buf, c.len);
+    }
+    free(buf);
+}
+
+/* ---------- console JSON ---------- */
+
+struct text {
+    char *p;
+    size_t len, cap;
+    bool full;
+};
+
+static void tprintf(struct text *t, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void tprintf(struct text *t, const char *fmt, ...)
+{
     va_list ap;
+    if (t->full)
+        return;
+    for (;;) {
+        va_start(ap, fmt);
+        int n = vsnprintf(t->p + t->len, t->cap - t->len, fmt, ap);
+        va_end(ap);
+        if (n < 0)
+            return;
+        if (t->len + (size_t)n < t->cap) {
+            t->len += (size_t)n;
+            return;
+        }
+        size_t cap = t->cap * 2 + (size_t)n;
+        char *p = realloc(t->p, cap);
+        if (!p) {
+            t->full = true;
+            t->p[t->len] = '\0';
+            return;
+        }
+        t->p = p;
+        t->cap = cap;
+    }
+}
 
-    va_start(ap, fmt);
-    vsnprintf(text, sizeof text, fmt, ap);
-    va_end(ap);
-    o = message_head(json, sizeof json, mono, type, device, address);
-    o += (size_t)snprintf(json + o, sizeof json - o, ",\"message\":");
-    o += json_str(json + o, sizeof json - o, text);
-    o += (size_t)snprintf(json + o, sizeof json - o, "}");
-    if (o < sizeof json)
-        add_message(json, o);
-    else
-        s_dropped++;
+static void tstr(struct text *t, const char *s)
+{
+    if (!s || !*s) {
+        tprintf(t, "null");
+        return;
+    }
+    tprintf(t, "\"");
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch == '"' || ch == '\\')
+            tprintf(t, "\\%c", ch);
+        else if (ch < 0x20)
+            tprintf(t, "\\u%04x", ch);
+        else
+            tprintf(t, "%c", ch);
+    }
+    tprintf(t, "\"");
 }
 
 static double convert(enum kl_quantity q, double v, const char **unit, int *dec)
@@ -187,120 +460,240 @@ static double convert(enum kl_quantity q, double v, const char **unit, int *dec)
     const bool f = false, inhg = false, metres = false, grains = false;
 #endif
     switch (q) {
-    case KL_Q_TEMPERATURE:
-        *unit = f ? "°F" : "°C";
-        *dec = 1;
-        return f ? kl_c_to_f(v) : v;
-    case KL_Q_TEMP_DIFF:
-        *unit = f ? "°F" : "°C";
-        *dec = 1;
-        return f ? kl_cdiff_to_fdiff(v) : v;
-    case KL_Q_PERCENT:
-        *unit = "%";
-        *dec = 1;
-        return v;
-    case KL_Q_PRESSURE:
-        *unit = inhg ? "inHg" : "hPa";
-        *dec = inhg ? 2 : 1;
+    case KL_Q_TEMPERATURE: *unit = f ? "°F" : "°C"; *dec = 1; return f ? kl_c_to_f(v) : v;
+    case KL_Q_TEMP_DIFF: *unit = f ? "°F" : "°C"; *dec = 1; return f ? kl_cdiff_to_fdiff(v) : v;
+    case KL_Q_PERCENT: *unit = "%"; *dec = 1; return v;
+    case KL_Q_PRESSURE: *unit = inhg ? "inHg" : "hPa"; *dec = inhg ? 2 : 1;
         return inhg ? kl_hpa_to_inhg(v) : v;
-    case KL_Q_ALTITUDE:
-        *unit = metres ? "m" : "ft";
-        *dec = 0;
-        return metres ? v : kl_m_to_ft(v);
-    case KL_Q_MIX_RATIO:
-        *unit = grains ? "gr/lb" : "g/kg";
-        *dec = 1;
+    case KL_Q_ALTITUDE: *unit = metres ? "m" : "ft"; *dec = 0; return metres ? v : kl_m_to_ft(v);
+    case KL_Q_MIX_RATIO: *unit = grains ? "gr/lb" : "g/kg"; *dec = 1;
         return grains ? kl_gkg_to_grlb(v) : v;
-    case KL_Q_INDEX:
-        *unit = "";
-        *dec = 1;
-        return v;
-    default:
-        *unit = "";
-        *dec = 2;
-        return v;
+    case KL_Q_INDEX: *unit = ""; *dec = 1; return v;
+    default: *unit = ""; *dec = 2; return v;
     }
 }
 
-void report_reading(int64_t mono, const char *device, const char *address,
-                    const struct kl_measurement *m, const bool *have, int n)
+static const char *event_type(uint8_t code)
 {
-    char json[1200];
-    size_t o = message_head(json, sizeof json, mono, "reading", device, address);
-    bool first = true;
-
-    o += (size_t)snprintf(json + o, sizeof json - o, ",\"readings\":{");
-    for (int i = 0; i < n && o < sizeof json; i++) {
-        const unsigned need = KL_MEAS_EXISTS | KL_MEAS_ENABLED;
-        if (!have[i] || (m[i].status & need) != need)
-            continue;
-        const char *unit;
-        int dec;
-        double v = convert(m[i].quantity, m[i].value, &unit, &dec);
-        char key[24];
-        if (m[i].def)
-            snprintf(key, sizeof key, "%s", m[i].def->key);
-        else
-            snprintf(key, sizeof key, "id_0x%04x", m[i].id);
-        o += (size_t)snprintf(json + o, sizeof json - o, "%s\"%s\":{\"value\":", first ? "" : ",",
-                              key);
-        if (m[i].status & KL_MEAS_VALID)
-            o += (size_t)snprintf(json + o, sizeof json - o, "%.*f", dec, v);
-        else
-            o += (size_t)snprintf(json + o, sizeof json - o, "null");
-        o += (size_t)snprintf(json + o, sizeof json - o, ",\"unit\":\"%s\"}", unit);
-        first = false;
-    }
-    o += (size_t)snprintf(json + o, sizeof json - o, "}}");
-    if (o < sizeof json)
-        add_message(json, o);
-    else
-        s_dropped++;
+    static const char *names[] = {
+        "?", "start", "table_full", "found", "watching", "connect_failed", "missed",
+        "reconnect_attempt", "reconnect_failed", "reconnected", "gave_up", "heard_again", "clock",
+    };
+    return code < sizeof names / sizeof names[0] ? names[code] : "?";
 }
 
-/* ---------- printing ---------- */
+static void event_text(const struct event *e, const struct wdev *w, char *out, size_t n)
+{
+    char r[24], d1[24], d2[24], t1[TS_LEN], t2[TS_LEN];
+
+    switch (e->code) {
+    case EV_START:
+        fmt_duration(e->b, d1, sizeof d1);
+        fmt_duration(e->c, d2, sizeof d2);
+        snprintf(out, n, "listening for Kestrel DROPs (up to %d connected at once; reconnect "
+                 "every %s for %s)", (int)e->a, d1, d2);
+        break;
+    case EV_TABLE_FULL:
+        snprintf(out, n, "a new DROP was heard, but %d are already remembered", (int)e->a);
+        break;
+    case EV_FOUND: {
+        const char *model = w ? kl_drop_model_name(w->model) : NULL;
+        snprintf(out, n, "%s heard; connecting", model ? model : "DROP");
+        break;
+    }
+    case EV_WATCHING:
+        snprintf(out, n, "watching %d measurements, an update every %d s", (int)e->a, (int)e->b);
+        break;
+    case EV_CONNECT_FAILED:
+        snprintf(out, n, "connect failed (%s); will try again when it is heard",
+                 reason_text((int)e->a, r, sizeof r));
+        break;
+    case EV_MISSED:
+        format_ts(e->b, t1);
+        if (e->c) {
+            format_ts(e->c, t2);
+            snprintf(out, n, "missed reading: disconnected at %s (%s); last reading %s", t1,
+                     reason_text((int)e->a, r, sizeof r), t2);
+        } else {
+            snprintf(out, n, "missed reading: disconnected at %s (%s) before the first reading",
+                     t1, reason_text((int)e->a, r, sizeof r));
+        }
+        break;
+    case EV_RECONNECT_ATTEMPT:
+        snprintf(out, n, "attempt %d of %d", (int)e->a, (int)e->b);
+        break;
+    case EV_RECONNECT_FAILED:
+        if (e->a)
+            snprintf(out, n, "attempt %d of %d failed (%s)", (int)e->a, (int)e->b,
+                     reason_text((int)e->c, r, sizeof r));
+        else
+            snprintf(out, n, "reconnect failed (%s); waiting to hear it again",
+                     reason_text((int)e->c, r, sizeof r));
+        break;
+    case EV_RECONNECTED:
+        fmt_duration(e->c, d1, sizeof d1);
+        if (e->a)
+            snprintf(out, n, "attempt %d of %d succeeded; watching again (away %s)", (int)e->a,
+                     (int)e->b, d1);
+        else
+            snprintf(out, n, "reconnected; watching again (away %s)", d1);
+        break;
+    case EV_GAVE_UP:
+        fmt_duration(e->b, d1, sizeof d1);
+        snprintf(out, n, "gave up after %d attempts over %s; will reconnect if it is heard "
+                 "advertising", (int)e->a, d1);
+        break;
+    case EV_HEARD_AGAIN:
+        snprintf(out, n, "heard advertising again; connecting");
+        break;
+    case EV_CLOCK:
+        if (e->a == 1)
+            snprintf(out, n, "clock set from NTP server %s", g_cfg.ntp);
+        else
+            snprintf(out, n, "clock set from this DROP");
+        break;
+    default:
+        snprintf(out, n, "event %u", e->code);
+    }
+}
+
+struct item {
+    int64_t t;
+    uint32_t seq;
+    int16_t slot; /* -1: gateway */
+    int16_t idx;
+    bool is_row;
+};
+
+static int item_cmp(const void *a, const void *b)
+{
+    const struct item *x = a, *y = b;
+    if (x->t != y->t)
+        return x->t < y->t ? -1 : 1;
+    return x->seq < y->seq ? -1 : (x->seq > y->seq);
+}
+
+static void print_console(void)
+{
+    int n = s_ngev;
+    for (int s = 0; s < SLOTS; s++)
+        if (s_w[s].used)
+            n += s_w[s].nrows + s_w[s].nevs;
+    struct item *items = n ? malloc(n * sizeof *items) : NULL;
+    struct text t = {.cap = 512 + (size_t)n * 360};
+    char ts[TS_LEN], ts2[TS_LEN], msg[200];
+    unsigned dropped = 0;
+
+    if ((n && !items) || !(t.p = malloc(t.cap))) {
+        free(items);
+        ESP_LOGW(TAG, "no memory to print the report");
+        return;
+    }
+    int k = 0;
+    for (int i = 0; i < s_ngev; i++)
+        items[k++] = (struct item){s_gev[i].t, s_gev[i].seq, -1, (int16_t)i, false};
+    for (int s = 0; s < SLOTS; s++) {
+        const struct wdev *w = &s_w[s];
+        if (!w->used)
+            continue;
+        dropped += w->dropped;
+        for (int i = 0; i < w->nrows; i++)
+            items[k++] = (struct item){w->rows[i].t, w->row_seq[i], (int16_t)s, (int16_t)i, true};
+        for (int i = 0; i < w->nevs; i++)
+            items[k++] = (struct item){w->evs[i].t, w->evs[i].seq, (int16_t)s, (int16_t)i, false};
+    }
+    if (n)
+        qsort(items, n, sizeof *items, item_cmp);
+
+    format_ts(s_start, ts);
+    format_ts(s_end, ts2);
+    tprintf(&t, "{\"window_start\":\"%s\",\"window_end\":\"%s\",\"messages\":[", ts, ts2);
+    for (int i = 0; i < n; i++) {
+        const struct item *it = &items[i];
+        const struct wdev *w = it->slot >= 0 ? &s_w[it->slot] : NULL;
+        format_ts(it->t, ts);
+        tprintf(&t, "%s{\"time\":\"%s\",\"type\":\"%s\",\"device\":", i ? "," : "", ts,
+                it->is_row ? "reading" : event_type(w ? w->evs[it->idx].code
+                                                      : s_gev[it->idx].code));
+        tstr(&t, w ? w->name : NULL);
+        tprintf(&t, ",\"address\":");
+        tstr(&t, w ? w->address : NULL);
+        if (it->is_row) {
+            const struct row *r = &w->rows[it->idx];
+            tprintf(&t, ",\"readings\":{");
+            for (int c = 0; c < w->ncols; c++) {
+                const struct kl_meas_def *def = kl_drop_meas_def(w->ids[c]);
+                const char *unit;
+                int dec;
+                double v = convert(def->quantity, (double)r->v[c] / def->divisor, &unit, &dec);
+                tprintf(&t, "%s\"%s\":{\"value\":", c ? "," : "", def->key);
+                if (r->valid & (1u << c))
+                    tprintf(&t, "%.*f", dec, v);
+                else
+                    tprintf(&t, "null");
+                tprintf(&t, ",\"unit\":\"%s\"}", unit);
+            }
+            tprintf(&t, "}}");
+        } else {
+            event_text(w ? &w->evs[it->idx] : &s_gev[it->idx], w, msg, sizeof msg);
+            tprintf(&t, ",\"message\":");
+            tstr(&t, msg);
+            tprintf(&t, "}");
+        }
+    }
+    tprintf(&t, "]");
+    if (dropped)
+        tprintf(&t, ",\"dropped\":%u", dropped);
+    tprintf(&t, ",\"free_heap\":%u,\"min_free_heap\":%u}\n", (unsigned)esp_get_free_heap_size(),
+            (unsigned)esp_get_minimum_free_heap_size());
+    free(items);
+    if (t.full) {
+        ESP_LOGW(TAG, "report too large to print");
+        free(t.p);
+        return;
+    }
+    if (xQueueSend(s_printq, &t.p, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "console is behind: a report was not printed");
+        free(t.p);
+    }
+}
 
 /* Printing runs in its own task, so a slow console never holds up Bluetooth. */
 static void printer_task(void *arg)
 {
-    struct window w;
-
+    char *p;
     for (;;) {
-        if (xQueueReceive(s_printq, &w, portMAX_DELAY) != pdTRUE)
+        if (xQueueReceive(s_printq, &p, portMAX_DELAY) != pdTRUE)
             continue;
-        fputs(w.head, stdout);
-        if (w.body)
-            fwrite(w.body, 1, w.len, stdout);
-        fputs(w.tail, stdout);
+        fputs(p, stdout);
         fflush(stdout);
-        free(w.body);
+        free(p);
     }
 }
 
+/* ---------- window end ---------- */
+
 void report_tick(int64_t now)
 {
-    char start[TS_LEN], end[TS_LEN];
-    struct window w;
-
+    if (s_ntp_synced) {
+        s_ntp_synced = false;
+        window_align();
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        report_event(now, NULL, EV_CLOCK, 1, tv.tv_sec, 0);
+    }
     if (now < s_end)
         return;
-    format_ts(s_start, start);
-    format_ts(s_end, end);
-    snprintf(w.head, sizeof w.head, "{\"window_start\":\"%s\",\"window_end\":\"%s\",\"messages\":[",
-             start, end);
-    if (s_dropped)
-        snprintf(w.tail, sizeof w.tail, "],\"dropped\":%u}\n", s_dropped);
-    else
-        snprintf(w.tail, sizeof w.tail, "]}\n");
-    w.body = s_body;
-    w.len = s_len;
-    if (xQueueSend(s_printq, &w, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "console is behind: a report was not printed");
-        free(s_body);
-    }
-    s_body = NULL;
-    s_len = s_cap = 0;
-    s_count = s_dropped = 0;
+
+    for (int s = 0; s < SLOTS; s++)
+        if (s_w[s].used && (s_w[s].nrows || s_w[s].nevs))
+            publish_device(&s_w[s]);
+    if (g_cfg.console_json)
+        print_console();
+
+    for (int s = 0; s < SLOTS; s++)
+        wdev_reset(&s_w[s]);
+    s_ngev = 0;
     s_start = s_end;
     window_align();
     if (s_end <= now) { /* fell behind: start afresh */
@@ -311,7 +704,7 @@ void report_tick(int64_t now)
 
 void report_init(void)
 {
-    s_printq = xQueueCreate(2, sizeof(struct window));
+    s_printq = xQueueCreate(2, sizeof(char *));
     xTaskCreate(printer_task, "report", 3072, NULL, 1, NULL);
     s_start = esp_timer_get_time();
     window_align();
