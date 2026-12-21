@@ -257,12 +257,20 @@ static void mqtt_start(void)
 static const char *wifi_reason(int r)
 {
     switch (r) {
+    case WIFI_REASON_AUTH_EXPIRE: return "authentication timed out";
+    case WIFI_REASON_ASSOC_LEAVE: return "left the network";
     case WIFI_REASON_NO_AP_FOUND: return "network not found";
     case WIFI_REASON_AUTH_FAIL: return "authentication failed";
     case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
     case WIFI_REASON_HANDSHAKE_TIMEOUT: return "wrong password?";
     case WIFI_REASON_ASSOC_FAIL: return "association failed";
     case WIFI_REASON_BEACON_TIMEOUT: return "signal lost";
+    case WIFI_REASON_CONNECTION_FAIL: return "connection failed";
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY:
+        return "network found, but its security does not match (password missing?)";
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD:
+        return "network found, but its security is weaker than allowed";
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: return "signal too weak";
     default: return "disconnected";
     }
 }
@@ -413,17 +421,52 @@ bool net_test(const struct config *c, char *msg, size_t n)
 
     s_testing = true;
     esp_timer_stop(s_retry_timer);
-    xEventGroupClearBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL);
     esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(300));
-    xEventGroupClearBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL);
+    vTaskDelay(pdMS_TO_TICKS(500));
     sta_config_apply(c);
-    esp_wifi_connect();
-    b = xEventGroupWaitBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL, pdFALSE, pdFALSE,
-                            pdMS_TO_TICKS(20000));
-    if (!(b & BIT_GOT_IP)) {
-        snprintf(msg, n, "Wi-Fi: could not join \"%s\" (%s)", c->wifi_ssid,
-                 (b & BIT_STA_FAIL) ? wifi_reason(s_last_reason) : "timed out");
+
+    /*
+     * Up to three tries in 30 s. A first association often fails on
+     * busy or roaming-capable networks, and the disconnect above can be
+     * reported late (reason ASSOC_LEAVE), which is not a failure.
+     */
+    int64_t deadline = esp_timer_get_time() + 30 * 1000000LL;
+    int tries = 0, reason = 0;
+    bool joined = false;
+    while (!joined && tries < 3 && esp_timer_get_time() < deadline) {
+        xEventGroupClearBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL);
+        esp_err_t e = esp_wifi_connect();
+        tries++;
+        if (e != ESP_OK)
+            ESP_LOGW(TAG, "test: connect: %s", esp_err_to_name(e));
+        for (;;) {
+            int64_t left_ms = (deadline - esp_timer_get_time()) / 1000;
+            if (left_ms <= 0)
+                break;
+            b = xEventGroupWaitBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL, pdTRUE, pdFALSE,
+                                    pdMS_TO_TICKS(left_ms));
+            if (b & BIT_GOT_IP) {
+                joined = true;
+                break;
+            }
+            if (!(b & BIT_STA_FAIL))
+                break; /* timed out */
+            if (s_last_reason == WIFI_REASON_ASSOC_LEAVE)
+                continue; /* our own earlier disconnect */
+            reason = s_last_reason;
+            ESP_LOGW(TAG, "test: join \"%s\" try %d failed: %s (%d)", c->wifi_ssid, tries,
+                     wifi_reason(reason), reason);
+            vTaskDelay(pdMS_TO_TICKS(1000));
+            break;
+        }
+    }
+    if (!joined) {
+        if (reason)
+            snprintf(msg, n, "Wi-Fi: could not join \"%s\" after %d tries: %s (reason %d)%s",
+                     c->wifi_ssid, tries, wifi_reason(reason), reason,
+                     c->wifi_pass[0] ? "" : ". No Wi-Fi password was entered.");
+        else
+            snprintf(msg, n, "Wi-Fi: could not join \"%s\" (timed out)", c->wifi_ssid);
         goto restore;
     }
     if (!c->host[0]) {
