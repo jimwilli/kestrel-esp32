@@ -21,3 +21,6 @@ CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 # Phones send long request headers to the setup page.
 CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
 CONFIG_HTTPD_MAX_URI_LEN=1024
+# Room for up to 1 KB of extra WebSocket headers; the buffer is freed after connecting.
+CONFIG_WS_BUFFER_SIZE=2048
+CONFIG_WS_DYNAMIC_BUFFER=y

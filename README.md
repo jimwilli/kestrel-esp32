@@ -44,9 +44,14 @@ The page sets:
   must chain to. Left blank, the gateway trusts ESP-IDF's bundle of common
   public root certificates instead, which suits servers with public
   certificates (such as Cloudflare's, whose issuing CA can change)
-* Cloudflare Access service token (optional): a client ID and secret, sent
-  as `CF-Access-Client-Id` and `CF-Access-Client-Secret` headers when the
-  WebSocket connection opens (`ws` and `wss` only)
+* HTTP headers (optional): up to 10 name/value pairs, 1 KB in all, sent
+  when the WebSocket connection opens (`ws` and `wss` only), such as a
+  Cloudflare Access service token (**Add Cloudflare Access** adds the
+  `CF-Access-Client-Id` and `CF-Access-Client-Secret` rows) or an
+  `Authorization` header. Values marked **Secret** are not shown again.
+  Names the WebSocket handshake sets itself (`Host`, `Upgrade`,
+  `Sec-WebSocket-*` and so on) are refused. Settings saved by older firmware
+  with a Cloudflare token become these two headers.
 * NTP server, report interval, and whether to print JSON on the console
 
 **Test** tries the settings (joins the network and connects to the broker)

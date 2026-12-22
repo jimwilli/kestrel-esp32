@@ -10,6 +10,8 @@
 
 #define CFG_STR 65
 #define CFG_CA_MAX 8192 /* bytes of PEM */
+#define CFG_HDR_MAX 10    /* extra WebSocket headers */
+#define CFG_HDR_BYTES 1024 /* their "Name: value\r\n" lines together, with the zero byte */
 
 enum mqtt_scheme { SCHEME_WS = 0, SCHEME_WSS, SCHEME_MQTT, SCHEME_MQTTS, SCHEME_COUNT };
 
@@ -30,8 +32,9 @@ struct config {
     char ntp[CFG_STR];   /* NTP server; empty for none */
     uint16_t report_s;   /* report window */
     bool console_json;   /* also print reports on the console */
-    char cf_id[CFG_STR + 32];     /* Cloudflare Access service token, sent as  */
-    char cf_secret[CFG_STR + 32]; /* headers on the WebSocket upgrade; or empty */
+    /* Extra headers on the WebSocket upgrade request, as sent: "Name: value\r\n" lines. */
+    char headers[CFG_HDR_BYTES];
+    uint16_t hdr_secret; /* bit i set: header i's value is not shown on the setup page */
     char *ca_pem;        /* CA certificate for wss/mqtts, or NULL for the built-in bundle */
 };
 
@@ -46,6 +49,13 @@ const char *scheme_name(uint8_t scheme);
 bool scheme_is_tls(uint8_t scheme);
 bool scheme_is_ws(uint8_t scheme);
 uint16_t scheme_default_port(uint8_t scheme);
+
+/*
+ * Steps through c->headers: *p starts at c->headers. Sets the name and value
+ * (not zero-terminated) of the next header. Returns false at the end.
+ */
+bool config_header_next(const char **p, const char **name, size_t *name_len, const char **value,
+                        size_t *value_len);
 
 /* Twelve hex digits of the Wi-Fi station MAC, e.g. "ac276e833538". */
 const char *gateway_id(void);

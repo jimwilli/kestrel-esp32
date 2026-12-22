@@ -11,7 +11,10 @@
 
 static const char *TAG = "config";
 #define NS "kestrel"
-#define CFG_VERSION 1
+#define CFG_VERSION 2
+
+#include <assert.h>
+#include <stddef.h>
 
 struct config g_cfg;
 
@@ -20,6 +23,51 @@ struct stored {
     uint32_t version;
     struct config c;
 };
+
+/* Version 1: Cloudflare Access fields in place of the headers. */
+struct config_v1 {
+    bool configured;
+    char wifi_ssid[33];
+    char wifi_pass[65];
+    uint8_t scheme;
+    char host[CFG_STR];
+    uint16_t port;
+    char path[CFG_STR];
+    char user[CFG_STR];
+    char pass[CFG_STR];
+    char client_id[CFG_STR];
+    char topic[CFG_STR];
+    uint8_t qos;
+    uint16_t keepalive;
+    char ntp[CFG_STR];
+    uint16_t report_s;
+    bool console_json;
+    char cf_id[CFG_STR + 32];
+    char cf_secret[CFG_STR + 32];
+    char *ca_pem;
+};
+struct stored_v1 {
+    uint32_t version;
+    struct config_v1 c;
+};
+static_assert(offsetof(struct config_v1, cf_id) == offsetof(struct config, headers),
+              "settings before the headers must keep their layout");
+
+bool config_header_next(const char **p, const char **name, size_t *name_len, const char **value,
+                        size_t *value_len)
+{
+    const char *s = *p, *colon, *end;
+    if (!s || !*s || !(colon = strchr(s, ':')) || !(end = strstr(colon, "\r\n")))
+        return false;
+    *name = s;
+    *name_len = (size_t)(colon - s);
+    *value = colon + 1;
+    while (**value == ' ')
+        (*value)++;
+    *value_len = (size_t)(end - *value);
+    *p = end + 2;
+    return true;
+}
 
 const char *gateway_id(void)
 {
@@ -71,17 +119,37 @@ void config_defaults(struct config *c)
 void config_load(void)
 {
     nvs_handle_t h;
-    struct stored s;
-    size_t n = sizeof s;
+    size_t n = 0;
+    union {
+        struct stored v2;
+        struct stored_v1 v1;
+    } *s = NULL;
 
     config_defaults(&g_cfg);
     if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK)
         return; /* nothing saved yet */
-    if (nvs_get_blob(h, "cfg", &s, &n) == ESP_OK && n == sizeof s && s.version == CFG_VERSION) {
-        s.c.ca_pem = NULL;
-        g_cfg = s.c;
+    if (nvs_get_blob(h, "cfg", NULL, &n) == ESP_OK && n <= sizeof *s && (s = calloc(1, sizeof *s)) &&
+        nvs_get_blob(h, "cfg", s, &n) == ESP_OK) {
+        if (n == sizeof s->v2 && s->v2.version == CFG_VERSION) {
+            s->v2.c.ca_pem = NULL;
+            g_cfg = s->v2.c;
+        } else if (n == sizeof s->v1 && s->v1.version == 1) {
+            struct config_v1 *o = &s->v1.c;
+            memcpy(&g_cfg, o, offsetof(struct config_v1, cf_id));
+            if (o->cf_id[0] && o->cf_secret[0]) {
+                snprintf(g_cfg.headers, sizeof g_cfg.headers,
+                         "CF-Access-Client-Id: %.*s\r\nCF-Access-Client-Secret: %.*s\r\n",
+                         (int)strnlen(o->cf_id, sizeof o->cf_id), o->cf_id,
+                         (int)strnlen(o->cf_secret, sizeof o->cf_secret), o->cf_secret);
+                g_cfg.hdr_secret = 1u << 1;
+            }
+            ESP_LOGW(TAG, "settings converted from version 1");
+        } else {
+            ESP_LOGW(TAG, "saved settings are from another version; using defaults");
+        }
         size_t ca = 0;
-        if (nvs_get_blob(h, "ca", NULL, &ca) == ESP_OK && ca > 1 && ca <= CFG_CA_MAX + 1) {
+        if (g_cfg.configured && nvs_get_blob(h, "ca", NULL, &ca) == ESP_OK && ca > 1 &&
+            ca <= CFG_CA_MAX + 1) {
             g_cfg.ca_pem = malloc(ca);
             if (g_cfg.ca_pem && nvs_get_blob(h, "ca", g_cfg.ca_pem, &ca) != ESP_OK) {
                 free(g_cfg.ca_pem);
@@ -89,22 +157,30 @@ void config_load(void)
             }
         }
     } else {
-        ESP_LOGW(TAG, "saved settings are missing or from another version; using defaults");
+        ESP_LOGW(TAG, "saved settings are missing; using defaults");
     }
+    free(s);
     nvs_close(h);
 }
 
 esp_err_t config_save(const struct config *c)
 {
     nvs_handle_t h;
-    struct stored s = {.version = CFG_VERSION, .c = *c};
+    struct stored *s = malloc(sizeof *s); /* too big for some task stacks */
     esp_err_t err;
 
-    s.c.ca_pem = NULL;
-    s.c.configured = true;
-    if ((err = nvs_open(NS, NVS_READWRITE, &h)) != ESP_OK)
+    if (!s)
+        return ESP_ERR_NO_MEM;
+    s->version = CFG_VERSION;
+    s->c = *c;
+    s->c.ca_pem = NULL;
+    s->c.configured = true;
+    if ((err = nvs_open(NS, NVS_READWRITE, &h)) != ESP_OK) {
+        free(s);
         return err;
-    err = nvs_set_blob(h, "cfg", &s, sizeof s);
+    }
+    err = nvs_set_blob(h, "cfg", s, sizeof *s);
+    free(s);
     if (err == ESP_OK) {
         if (c->ca_pem && c->ca_pem[0])
             err = nvs_set_blob(h, "ca", c->ca_pem, strlen(c->ca_pem) + 1);

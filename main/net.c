@@ -183,16 +183,11 @@ static void fill_mqtt_cfg(const struct config *c, const char *uri, esp_mqtt_clie
  */
 static void set_ws_headers(esp_mqtt_client_handle_t client, const struct config *c)
 {
-    char h[2 * (CFG_STR + 32) + 64];
-
-    if (!scheme_is_ws(c->scheme) || !c->cf_id[0])
+    if (!scheme_is_ws(c->scheme) || !c->headers[0])
         return;
     esp_transport_handle_t t = esp_mqtt_client_get_transport(client, (char *)scheme_name(c->scheme));
-    if (!t)
-        return;
-    snprintf(h, sizeof h, "CF-Access-Client-Id: %s\r\nCF-Access-Client-Secret: %s\r\n", c->cf_id,
-             c->cf_secret);
-    esp_transport_ws_set_headers(t, h);
+    if (t)
+        esp_transport_ws_set_headers(t, c->headers); /* copied */
 }
 
 static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)

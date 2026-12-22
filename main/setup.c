@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "config.h"
 #include "driver/gpio.h"
@@ -138,6 +139,18 @@ static void html(struct text *t, const char *s)
     }
 }
 
+/* Text inside a JavaScript string in a <script>: no quote, backslash, < or control. */
+static void js(struct text *t, const char *s, size_t n)
+{
+    for (size_t i = 0; i < n && s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == '"' || c == '\\' || c == '<' || c == '>' || c == '&')
+            tprintf(t, "\\u%04x", c);
+        else
+            tprintf(t, "%c", c);
+    }
+}
+
 static int hexval(char c)
 {
     if (c >= '0' && c <= '9')
@@ -211,6 +224,112 @@ static char *read_body(httpd_req_t *req)
     return b;
 }
 
+/* A header name: an HTTP token. */
+static bool header_name_ok(const char *s)
+{
+    if (!*s)
+        return false;
+    for (; *s; s++)
+        if (!isalnum((unsigned char)*s) && !strchr("!#$%&'*+-.^_`|~", *s))
+            return false;
+    return true;
+}
+
+/* The saved value of a secret header with this name, or NULL. */
+static const char *saved_secret(const struct config *base, const char *name, size_t *len)
+{
+    const char *p = base->headers, *n, *v;
+    size_t nl, vl;
+    for (int i = 0; config_header_next(&p, &n, &nl, &v, &vl); i++) {
+        if ((base->hdr_secret >> i & 1) && nl == strlen(name) && strncasecmp(n, name, nl) == 0) {
+            *len = vl;
+            return v;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * Headers from form fields hn<i> (name), hv<i> (value) and hs<i> (secret).
+ * A blank value keeps the saved value of a secret header of the same name.
+ */
+static const char *form_headers(const char *body, const struct config *base, struct config *c)
+{
+    static const char *reserved[] = {"Host", "Connection", "Upgrade", "User-Agent",
+                                     "Sec-WebSocket-Key", "Sec-WebSocket-Version",
+                                     "Sec-WebSocket-Protocol", "Content-Length",
+                                     "Transfer-Encoding"};
+    static char err[192];
+    char key[16], name[CFG_STR], value[CFG_HDR_BYTES];
+    char out[CFG_HDR_BYTES];
+    size_t o = 0;
+    int count = 0;
+    uint16_t secret = 0;
+
+    for (int i = 0; i < 2 * CFG_HDR_MAX; i++) {
+        snprintf(key, sizeof key, "hn%d", i);
+        if (!field(body, key, name, sizeof name))
+            continue;
+        trim(name);
+        snprintf(key, sizeof key, "hv%d", i);
+        field(body, key, value, sizeof value);
+        trim(value);
+        snprintf(key, sizeof key, "hs%d", i);
+        char on[8];
+        bool sec = field(body, key, on, sizeof on);
+        if (!name[0]) {
+            if (value[0])
+                return "A header has a value but no name.";
+            continue; /* empty row */
+        }
+        if (!header_name_ok(name)) {
+            snprintf(err, sizeof err, "Header name \"%.40s\" may only contain letters, digits "
+                     "and !#$%%&'*+-.^_`|~ (no spaces).", name);
+            return err;
+        }
+        for (size_t r = 0; r < sizeof reserved / sizeof *reserved; r++)
+            if (strcasecmp(name, reserved[r]) == 0) {
+                snprintf(err, sizeof err, "The gateway sets the %s header itself.", reserved[r]);
+                return err;
+            }
+        const char *n, *v, *p = out;
+        size_t nl, vl;
+        out[o] = '\0';
+        while (config_header_next(&p, &n, &nl, &v, &vl))
+            if (nl == strlen(name) && strncasecmp(n, name, nl) == 0) {
+                snprintf(err, sizeof err, "The header %.40s is listed twice.", name);
+                return err;
+            }
+        if (!value[0]) {
+            const char *keep = saved_secret(base, name, &vl);
+            if (!keep) {
+                snprintf(err, sizeof err, "The header %.40s needs a value.", name);
+                return err;
+            }
+            snprintf(value, sizeof value, "%.*s", (int)vl, keep);
+        }
+        for (const char *q = value; *q; q++)
+            if ((*q < ' ' && *q != '\t') || *q > '~') {
+                snprintf(err, sizeof err, "The value of %.40s contains line breaks or characters "
+                         "other than plain ASCII.", name);
+                return err;
+            }
+        if (count == CFG_HDR_MAX)
+            return "At most 10 headers.";
+        int w = snprintf(out + o, sizeof out - o, "%s: %s\r\n", name, value);
+        if (w < 0 || o + (size_t)w >= sizeof out)
+            return "The headers are too long together (1 KB at most).";
+        o += (size_t)w;
+        if (sec)
+            secret |= (uint16_t)(1u << count);
+        count++;
+    }
+    memcpy(c->headers, out, o + 1);
+    c->headers[o] = '\0';
+    c->hdr_secret = secret;
+    return NULL;
+}
+
 /*
  * Settings from a form, on top of base. Blank passwords keep base's.
  * Returns NULL if they are acceptable, else what is wrong.
@@ -218,7 +337,7 @@ static char *read_body(httpd_req_t *req)
 static const char *form_to_config(const char *body, const struct config *base, struct config *c)
 {
     static char ca[CFG_CA_MAX + 1];
-    char v[CFG_STR], v2[sizeof c->cf_secret];
+    char v[CFG_STR];
 
     *c = *base;
     c->ca_pem = NULL;
@@ -257,14 +376,7 @@ static const char *form_to_config(const char *body, const struct config *base, s
     field(body, "report", v, sizeof v);
     long rep = strtol(v, NULL, 10);
     c->console_json = field(body, "console", v, sizeof v);
-    field(body, "cfid", c->cf_id, sizeof c->cf_id);
-    trim(c->cf_id);
-    if (field(body, "cfsecret", v2, sizeof v2) && v2[0]) {
-        trim(v2);
-        snprintf(c->cf_secret, sizeof c->cf_secret, "%s", v2);
-    }
-    if (!c->cf_id[0])
-        c->cf_secret[0] = '\0';
+    const char *herr = form_headers(body, base, c);
     field(body, "ca", ca, sizeof ca);
     trim(ca);
 
@@ -293,15 +405,8 @@ static const char *form_to_config(const char *body, const struct config *base, s
             return "The CA certificate must be in PEM form (-----BEGIN CERTIFICATE-----).";
         c->ca_pem = ca; /* static: valid until the next form */
     }
-    /* Header values: printable, no spaces, so they cannot break the request. */
-    for (const char *p = c->cf_id; *p; p++)
-        if (*p <= ' ' || *p > '~')
-            return "The Cloudflare Access client ID contains spaces or unusual characters.";
-    for (const char *p = c->cf_secret; *p; p++)
-        if (*p <= ' ' || *p > '~')
-            return "The Cloudflare Access client secret contains spaces or unusual characters.";
-    if (c->cf_id[0] && !c->cf_secret[0])
-        return "A Cloudflare Access client ID needs its client secret.";
+    if (herr)
+        return herr;
     return NULL;
 }
 
@@ -318,6 +423,8 @@ static const char PAGE_HEAD[] =
     "input[type=checkbox]{width:auto}.row{display:flex;gap:.6em}.row>*{flex:1}"
     ".small{font-size:.85em;color:#555}button{font:inherit;padding:.5em 1.2em;margin:.8em .5em 0 0}"
     "#result{margin-top:.8em;padding:.5em;display:none;border-radius:4px}"
+    ".hdr{border-left:3px solid #ccc;padding-left:.5em;margin:.5em 0}"
+    ".hdr label{display:inline;margin-right:1em}.hdr button{margin:.3em 0;padding:.2em .8em}"
     ".ok{background:#e3f4e3}.bad{background:#fbe5e5}textarea{height:7em;font-family:monospace}"
     "</style></head><body>";
 
@@ -408,15 +515,29 @@ static esp_err_t page_get(httpd_req_t *req)
     html(&t, g_cfg.ca_pem);
     tprintf(&t, "</textarea><input type=file accept='.pem,.crt,.cer' onchange=loadca(this)>");
 
-    tprintf(&t, "<h2>Cloudflare Access (optional)</h2><p class=small>For ws and wss: a service "
-            "token sent as CF-Access-Client-Id and CF-Access-Client-Secret headers when the "
-            "WebSocket connection opens.</p>");
-    input(&t, "Client ID", "cfid", "text", g_cfg.cf_id,
-          "placeholder='xxxxxxxx.access' autocapitalize=off autocomplete=off");
-    input(&t, "Client secret", "cfsecret", "password", "",
-          g_cfg.cf_secret[0] ? "placeholder='(saved; leave blank to keep)' autocomplete=off"
-                             : "autocomplete=off");
-    tprintf(&t, "<p class=small>Clear the client ID to stop sending the headers.</p>");
+    tprintf(&t, "<h2>HTTP headers (optional)</h2><p class=small>For ws and wss: sent when the "
+            "WebSocket connection opens, for example a Cloudflare Access service token or an "
+            "Authorization header. Values marked secret are not shown again; leave one blank to "
+            "keep its saved value.</p><div id=hdrs></div>"
+            "<button type=button id=hadd onclick=hrow()>Add header</button>"
+            "<button type=button onclick=hcf()>Add Cloudflare Access</button>"
+            "<noscript><p class=small>Headers need JavaScript.</p></noscript>");
+    /* The saved headers, for the script; secret values left out. */
+    tprintf(&t, "<script>const H=[");
+    {
+        const char *p = g_cfg.headers, *n, *v;
+        size_t nl, vl;
+        for (int i = 0; config_header_next(&p, &n, &nl, &v, &vl); i++) {
+            bool sec = g_cfg.hdr_secret >> i & 1;
+            tprintf(&t, "%s[\"", i ? "," : "");
+            js(&t, n, nl);
+            tprintf(&t, "\",\"");
+            if (!sec)
+                js(&t, v, vl);
+            tprintf(&t, "\",%d]", sec);
+        }
+    }
+    tprintf(&t, "];</script>");
 
     tprintf(&t, "<h2>Other</h2>");
     input(&t, "NTP server", "ntp", "text", g_cfg.ntp, "placeholder='blank: use the DROP clock'");
@@ -447,6 +568,21 @@ static esp_err_t page_get(httpd_req_t *req)
             "$('netsel').value=cur||(l.length?l[0].ssid:'');pick();"
             "$('scanmsg').textContent=' '+l.length+' found';"
             "}catch(e){$('scanmsg').textContent=' scan failed; try again';}}"
+            "function hnum(){const r=[...$('hdrs').children];r.forEach((d,i)=>{"
+            "const f=d.querySelectorAll('input');f[0].name='hn'+i;f[1].name='hv'+i;"
+            "f[2].name='hs'+i;});$('hadd').disabled=r.length>=10;}"
+            "function hrow(n='',v='',s=0,saved=0){const d=document.createElement('div');"
+            "d.className='hdr';d.innerHTML='<div class=row><input placeholder=Name "
+            "autocapitalize=off autocomplete=off><input placeholder=Value autocapitalize=off "
+            "autocomplete=off></div><label class=small><input type=checkbox> Secret</label>"
+            "<button type=button class=small>Remove</button>';"
+            "const f=d.querySelectorAll('input');f[0].value=n;f[1].value=v;f[2].checked=!!s;"
+            "const typ=()=>f[1].type=f[2].checked?'password':'text';typ();f[2].onchange=typ;"
+            "if(saved)f[1].placeholder='(saved; leave blank to keep)';"
+            "d.querySelector('button').onclick=()=>{d.remove();hnum();};"
+            "$('hdrs').append(d);hnum();return f;}"
+            "function hcf(){hrow('CF-Access-Client-Id')[1].focus();hrow('CF-Access-Client-Secret','',1);}"
+            "H.forEach(h=>hrow(h[0],h[1],h[2],h[2]));"
             "function show(ok,m){const r=$('result');r.style.display='block';"
             "r.className=ok?'ok':(ok===false?'bad':'');r.textContent=m;}"
             "async function test(){show(null,'Testing… (up to a minute; this page may lose its "
