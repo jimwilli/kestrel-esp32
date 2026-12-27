@@ -290,12 +290,26 @@ static int column(struct wdev *w, uint16_t id)
     return at;
 }
 
+/* Sample slot of each device's last kept reading (kept across windows). */
+static int64_t s_sample_slot[SLOTS];
+static bool s_sample_any[SLOTS];
+
 void report_reading(int64_t t, const struct report_dev *d, const struct kl_measurement *m,
                     const bool *have, int n)
 {
     struct wdev *w = wdev_for(d);
     if (!w)
         return;
+    if (g_cfg.sample_s && d->slot >= 0 && d->slot < SLOTS) {
+        /* Keep the first reading at or after each multiple of the sample interval. */
+        int64_t us = (int64_t)g_cfg.sample_s * S_US;
+        int64_t at = t + (s_clock_set ? offset() : 0);
+        int64_t slot = at >= 0 ? at / us : (at - us + 1) / us;
+        if (s_sample_any[d->slot] && slot == s_sample_slot[d->slot])
+            return;
+        s_sample_slot[d->slot] = slot;
+        s_sample_any[d->slot] = true;
+    }
     if (w->nrows >= MAX_ROWS) {
         w->dropped++;
         return;

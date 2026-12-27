@@ -35,6 +35,7 @@ struct config {
     /* Extra headers on the WebSocket upgrade request, as sent: "Name: value\r\n" lines. */
     char headers[CFG_HDR_BYTES];
     uint16_t hdr_secret; /* bit i set: header i's value is not shown on the setup page */
+    uint16_t sample_s;   /* keep one DROP reading per this many seconds; 0: all */
     char *ca_pem;        /* CA certificate for wss/mqtts, or NULL for the built-in bundle */
 };
 

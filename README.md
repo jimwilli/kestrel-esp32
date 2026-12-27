@@ -8,6 +8,8 @@ broker as CBOR, over Wi-Fi.
 
 * It scans continuously and connects to each DROP it hears, up to four.
 * Readings and events are collected for a report window (60 s by default).
+  One DROP reading is kept per sample interval (30 s by default, at whole
+  multiples of it in UTC; 0 keeps every reading the DROP sends).
   At the end of each window it publishes one CBOR message per DROP, and
   optionally prints the whole window as one line of JSON on the USB console.
   Once the clock is set, windows end on whole multiples of the window in UTC.
@@ -56,7 +58,8 @@ The page sets:
   Names the WebSocket handshake sets itself (`Host`, `Upgrade`,
   `Sec-WebSocket-*` and so on) are refused. Settings saved by older firmware
   with a Cloudflare token become these two headers.
-* NTP server, report interval, and whether to print JSON on the console
+* NTP server, report interval, sample interval, and whether to print JSON
+  on the console
 
 **Test** tries the settings (joins the network and connects to the broker)
 and shows the result. **Save and restart** stores them in NVS and restarts.

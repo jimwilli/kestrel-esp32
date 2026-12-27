@@ -16,6 +16,11 @@ menu "Kestrel DROP watcher"
         range 5 3600
         default 60
 
+    config KESTREL_SAMPLE_INTERVAL_S
+        int "Default seconds between DROP readings kept; 0 keeps all (the setup page can change it)"
+        range 0 3600
+        default 30
+
     config KESTREL_RETRY_INTERVAL_S
         int "Seconds between reconnection attempts"
         range 10 3600

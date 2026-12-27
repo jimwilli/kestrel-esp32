@@ -41,6 +41,11 @@ void app_main(void)
         printf("Wi-Fi \"%s\"; MQTT %s%s%s:%u; hold BOOT for 3 s for setup.\n", g_cfg.wifi_ssid,
                g_cfg.host[0] ? scheme_name(g_cfg.scheme) : "(none)",
                g_cfg.host[0] ? "://" : "", g_cfg.host, g_cfg.port);
+    if (g_cfg.sample_s)
+        printf("Keeping one DROP reading per %u s; reporting every %u s.\n", g_cfg.sample_s,
+               g_cfg.report_s);
+    else
+        printf("Keeping every DROP reading; reporting every %u s.\n", g_cfg.report_s);
 
     report_init();
     net_init();

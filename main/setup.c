@@ -375,6 +375,8 @@ static const char *form_to_config(const char *body, const struct config *base, s
     trim(c->ntp);
     field(body, "report", v, sizeof v);
     long rep = strtol(v, NULL, 10);
+    field(body, "sample", v, sizeof v);
+    long smp = v[0] ? strtol(v, NULL, 10) : 0;
     c->console_json = field(body, "console", v, sizeof v);
     const char *herr = form_headers(body, base, c);
     field(body, "ca", ca, sizeof ca);
@@ -400,6 +402,9 @@ static const char *form_to_config(const char *body, const struct config *base, s
     if (rep < 10 || rep > 3600)
         return "The report interval must be 10 to 3600 seconds.";
     c->report_s = (uint16_t)rep;
+    if (smp < 0 || smp > rep)
+        return "The sample interval must be 0 (keep every reading) up to the report interval.";
+    c->sample_s = (uint16_t)smp;
     if (ca[0]) {
         if (!strstr(ca, "-----BEGIN CERTIFICATE-----"))
             return "The CA certificate must be in PEM form (-----BEGIN CERTIFICATE-----).";
@@ -543,6 +548,10 @@ static esp_err_t page_get(httpd_req_t *req)
     input(&t, "NTP server", "ntp", "text", g_cfg.ntp, "placeholder='blank: use the DROP clock'");
     snprintf(num, sizeof num, "%u", g_cfg.report_s);
     input(&t, "Report interval (s)", "report", "number", num, "min=10 max=3600");
+    snprintf(num, sizeof num, "%u", g_cfg.sample_s);
+    input(&t, "Sample interval (s)", "sample", "number", num, "min=0 max=3600");
+    tprintf(&t, "<p class=small>One DROP reading is kept per sample interval (at whole multiples "
+            "of it in UTC); 0 keeps every reading the DROP sends.</p>");
     tprintf(&t, "<label class=small><input type=checkbox name=console%s> Also print reports as "
             "JSON on the USB console</label>", g_cfg.console_json ? " checked" : "");
 

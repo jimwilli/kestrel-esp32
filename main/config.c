@@ -11,7 +11,7 @@
 
 static const char *TAG = "config";
 #define NS "kestrel"
-#define CFG_VERSION 2
+#define CFG_VERSION 3
 
 #include <assert.h>
 #include <stddef.h>
@@ -52,6 +52,36 @@ struct stored_v1 {
 };
 static_assert(offsetof(struct config_v1, cf_id) == offsetof(struct config, headers),
               "settings before the headers must keep their layout");
+
+/* Version 2: no sample interval. */
+struct config_v2 {
+    bool configured;
+    char wifi_ssid[33];
+    char wifi_pass[65];
+    uint8_t scheme;
+    char host[CFG_STR];
+    uint16_t port;
+    char path[CFG_STR];
+    char user[CFG_STR];
+    char pass[CFG_STR];
+    char client_id[CFG_STR];
+    char topic[CFG_STR];
+    uint8_t qos;
+    uint16_t keepalive;
+    char ntp[CFG_STR];
+    uint16_t report_s;
+    bool console_json;
+    char headers[CFG_HDR_BYTES];
+    uint16_t hdr_secret;
+    char *ca_pem;
+};
+struct stored_v2 {
+    uint32_t version;
+    struct config_v2 c;
+};
+static_assert(offsetof(struct config_v2, hdr_secret) == offsetof(struct config, hdr_secret) &&
+                  offsetof(struct config, sample_s) == offsetof(struct config, hdr_secret) + 2,
+              "settings before the sample interval must keep their layout");
 
 bool config_header_next(const char **p, const char **name, size_t *name_len, const char **value,
                         size_t *value_len)
@@ -113,6 +143,7 @@ void config_defaults(struct config *c)
     c->keepalive = 60;
     strcpy(c->ntp, "pool.ntp.org");
     c->report_s = CONFIG_KESTREL_REPORT_INTERVAL_S;
+    c->sample_s = CONFIG_KESTREL_SAMPLE_INTERVAL_S;
     c->console_json = true;
 }
 
@@ -121,7 +152,8 @@ void config_load(void)
     nvs_handle_t h;
     size_t n = 0;
     union {
-        struct stored v2;
+        struct stored v3;
+        struct stored_v2 v2;
         struct stored_v1 v1;
     } *s = NULL;
 
@@ -130,9 +162,12 @@ void config_load(void)
         return; /* nothing saved yet */
     if (nvs_get_blob(h, "cfg", NULL, &n) == ESP_OK && n <= sizeof *s && (s = calloc(1, sizeof *s)) &&
         nvs_get_blob(h, "cfg", s, &n) == ESP_OK) {
-        if (n == sizeof s->v2 && s->v2.version == CFG_VERSION) {
-            s->v2.c.ca_pem = NULL;
-            g_cfg = s->v2.c;
+        if (n == sizeof s->v3 && s->v3.version == CFG_VERSION) {
+            s->v3.c.ca_pem = NULL;
+            g_cfg = s->v3.c;
+        } else if (n == sizeof s->v2 && s->v2.version == 2) {
+            memcpy(&g_cfg, &s->v2.c, offsetof(struct config, sample_s));
+            ESP_LOGW(TAG, "settings converted from version 2");
         } else if (n == sizeof s->v1 && s->v1.version == 1) {
             struct config_v1 *o = &s->v1.c;
             memcpy(&g_cfg, o, offsetof(struct config_v1, cf_id));
