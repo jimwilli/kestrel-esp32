@@ -29,6 +29,8 @@ enum ev_code {
     EV_GAVE_UP = 10,          /* a: attempts, b: window s */
     EV_HEARD_AGAIN = 11,      /* heard advertising after giving up; connecting */
     EV_CLOCK = 12,            /* a: source (enum clock_source), b: Unix time */
+    EV_DROP_CLOCK = 13,       /* a: DROP clock minus UTC, s; b: 0 set, 1 refused, 2 no reply;
+                                 c: LiNK refusal reason */
 };
 
 /* Where the clock was set from, as sent in EV_CLOCK. Do not renumber. */
@@ -59,6 +61,8 @@ void report_init(void);
 
 /* Wall clock, once it has been set from NTP or a DROP. */
 bool clock_is_set(void);
+bool clock_is_accurate(void); /* set from NTP or GPS */
+int64_t clock_now_us(void);   /* Unix time, microseconds (valid once the clock is set) */
 void clock_set_utc(const struct kl_datetime *dt); /* from a DROP */
 void clock_set_from_system(void);                 /* system time was just set (NTP) */
 /* GPS: unix_us was the UTC time at esp_timer time mono_us. */

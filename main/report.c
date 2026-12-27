@@ -16,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
+#include "kestrel/link.h"
 #include "kestrel/units.h"
 #include "gps.h"
 #include "net.h"
@@ -48,6 +49,12 @@ static int64_t window_us(void) { return (int64_t)g_cfg.report_s * S_US; }
 
 bool clock_is_set(void) { return s_clock_set; }
 
+bool clock_is_accurate(void)
+{
+    int src = s_clock_src;
+    return src == CLOCK_NTP || src == CLOCK_GPS_PPS || src == CLOCK_GPS;
+}
+
 static int64_t offset(void)
 {
     int64_t o;
@@ -58,6 +65,8 @@ static int64_t offset(void)
 }
 
 /* report: whether report_tick() records the change (watch.c records DROP's itself). */
+int64_t clock_now_us(void) { return esp_timer_get_time() + offset(); }
+
 static void set_offset(int64_t o, int src, bool report)
 {
     portENTER_CRITICAL(&s_clock_lock);
@@ -369,6 +378,7 @@ static int event_nargs(uint8_t code)
 {
     switch (code) {
     case EV_START: case EV_MISSED: case EV_RECONNECT_FAILED: case EV_RECONNECTED: return 3;
+    case EV_DROP_CLOCK: return 3;
     case EV_WATCHING: case EV_RECONNECT_ATTEMPT: case EV_GAVE_UP: case EV_CLOCK: return 2;
     case EV_TABLE_FULL: case EV_CONNECT_FAILED: return 1;
     default: return 0;
@@ -597,6 +607,7 @@ static const char *event_type(uint8_t code)
     static const char *names[] = {
         "?", "start", "table_full", "found", "watching", "connect_failed", "missed",
         "reconnect_attempt", "reconnect_failed", "reconnected", "gave_up", "heard_again", "clock",
+        "drop_clock",
     };
     return code < sizeof names / sizeof names[0] ? names[code] : "?";
 }
@@ -675,6 +686,18 @@ static void event_text(const struct event *e, const struct wdev *w, char *out, s
         else
             snprintf(out, n, "clock set from this DROP");
         break;
+    case EV_DROP_CLOCK: {
+        long long off = e->a < 0 ? -e->a : e->a;
+        const char *dir = e->a < 0 ? "behind" : "ahead";
+        if (e->b == 0)
+            snprintf(out, n, "DROP clock was %lld s %s; set to UTC", off, dir);
+        else if (e->b == 1)
+            snprintf(out, n, "DROP clock is %lld s %s; the DROP refused the new time (%s)", off,
+                     dir, kl_nack_reason_name((uint16_t)e->c));
+        else
+            snprintf(out, n, "DROP clock is %lld s %s; no reply to the new time", off, dir);
+        break;
+    }
     default:
         snprintf(out, n, "event %u", e->code);
     }

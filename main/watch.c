@@ -52,6 +52,9 @@ static const char *TAG = "watch";
 #define NAME_WAIT_US (1 * S_US)       /* let a scan response bring the name */
 #define HEARD_HOLDOFF_US (30 * S_US)  /* after a failed connect on hearing it */
 #define LINK_TIMEOUT_US (5 * S_US)
+#define CLOCK_CHECK_US (24 * 3600 * S_US) /* how often a DROP's clock is checked */
+#define CLOCK_RETRY_US (3600 * S_US)      /* after a check that failed */
+#define CLOCK_TOLERANCE_S 2               /* a DROP clock this close is left alone */
 #define DEFAULT_TX_S 5
 #define MAX_MEAS 15
 #define MAX_CHRS 40
@@ -63,7 +66,7 @@ enum step {
     STEP_DISC_SVC, STEP_DISC_CHRS, STEP_DISC_DSCS, STEP_READ_SETTINGS, STEP_READ_NAME,
     STEP_READ_SERIAL,
     STEP_MDS_SVC, STEP_MDS_CHRS, STEP_MDS_DSCS, STEP_MDS_CCCD, STEP_LINK_SEND,
-    STEP_LINK_WAIT, STEP_LINK_ACK, STEP_SUBSCRIBE, STEP_DONE,
+    STEP_LINK_WAIT, STEP_LINK_ACK, STEP_SET_SEND, STEP_SET_WAIT, STEP_SUBSCRIBE, STEP_DONE,
 };
 
 struct meas_chr {
@@ -103,12 +106,19 @@ struct dev {
     uint16_t chr_vals[MAX_CHRS]; /* every characteristic value, for descriptors */
     int nchr;
 
-    /* LiNK time query */
+    /* LiNK: reading and setting the DROP's clock */
     uint8_t tx[KL_HDLC_ENCODED_MAX(64) + KL_MDS_CHUNK];
     size_t tx_len, tx_off;
     int64_t link_deadline;
     bool link_got_ack, link_data_ready, link_nacked;
+    uint8_t nack_reason;
     enum step after_send;
+    bool link_ok;                 /* LiNK indications are on for this connection */
+    enum kl_dt_layout dt_layout;  /* as the DROP sends its time */
+    uint8_t dt_len;
+    int64_t clock_checked;        /* when the DROP's clock was last compared (0: never) */
+    int64_t drop_off_s;           /* DROP clock minus UTC, at the last check */
+    bool clock_set_needed;
 
     /* Readings */
     uint8_t tx_s;
@@ -123,7 +133,8 @@ static uint8_t s_own_addr_type;
 static bool s_synced;
 static struct dev *s_connecting;
 static struct ble_npl_callout s_tick;
-static struct kl_hdlc_decoder s_dec; /* one LiNK query at a time */
+static struct kl_hdlc_decoder s_dec; /* one LiNK exchange at a time, ... */
+static struct dev *s_link_dev;       /* ... by this device */
 static bool s_table_full_said;
 static ble_uuid_any_t s_drop_svc, s_mds_svc, s_mds_p2c, s_mds_c2p;
 
@@ -393,13 +404,35 @@ static void setup_fail(struct dev *d, const char *what, int status)
     ble_gap_terminate(conn, BLE_ERR_REM_USER_CONN_TERM);
 }
 
-/* The LiNK time query is optional: on any problem, carry on without it. */
+static bool link_current(struct dev *d, uint16_t conn)
+{
+    return (d->st == ST_SETUP || d->st == ST_WATCHING) && d->conn == conn && s_link_dev == d;
+}
+
+/* The LiNK exchange is over: carry on with setup, or keep watching. */
+static void link_done(struct dev *d)
+{
+    if (s_link_dev == d)
+        s_link_dev = NULL;
+    if (d->st == ST_SETUP) {
+        d->step = STEP_SUBSCRIBE;
+        d->idx = 0;
+        step(d);
+    } else {
+        d->step = STEP_DONE;
+    }
+}
+
+/* LiNK is optional: on any problem, carry on without it. */
 static void link_skip(struct dev *d, const char *why)
 {
-    ESP_LOGW(TAG, "%s: clock not read over LiNK: %s", who(d), why);
-    d->step = STEP_SUBSCRIBE;
-    d->idx = 0;
-    step(d);
+    bool setting = d->step == STEP_SET_SEND || d->step == STEP_SET_WAIT;
+    ESP_LOGW(TAG, "%s: clock not %s over LiNK: %s", who(d), setting ? "set" : "read", why);
+    if (setting)
+        EVENT(now_us(), d, EV_DROP_CLOCK, d->drop_off_s, d->link_nacked ? 1 : 2, d->nack_reason);
+    if (clock_is_accurate()) /* try again in an hour */
+        d->clock_checked = now_us() - CLOCK_CHECK_US + CLOCK_RETRY_US;
+    link_done(d);
 }
 
 static int on_svc(uint16_t conn, const struct ble_gatt_error *err,
@@ -619,19 +652,21 @@ static int on_serial(uint16_t conn, const struct ble_gatt_error *err, struct ble
 
 static void link_send_chunk(struct dev *d);
 
+static void clock_was_set(struct dev *d);
+
 static int on_link_write(uint16_t conn, const struct ble_gatt_error *err,
                          struct ble_gatt_attr *attr, void *arg)
 {
     struct dev *d = arg;
 
-    if (!setup_current(d, conn))
+    if (!link_current(d, conn))
         return 0;
     if (err->status != 0) {
         link_skip(d, "write failed");
         return 0;
     }
     if (d->link_nacked) {
-        link_skip(d, "time query refused");
+        link_skip(d, "refused");
         return 0;
     }
     d->tx_off += KL_MDS_CHUNK;
@@ -639,12 +674,21 @@ static int on_link_write(uint16_t conn, const struct ble_gatt_error *err,
         link_send_chunk(d);
         return 0;
     }
-    if (d->after_send == STEP_LINK_WAIT && d->link_data_ready)
+    if (d->after_send == STEP_LINK_WAIT && d->link_data_ready) {
         d->step = STEP_LINK_ACK;
-    else
+    } else if (d->after_send == STEP_SET_WAIT && d->link_got_ack) {
+        clock_was_set(d);
+        return 0;
+    } else if (d->after_send == STEP_DONE) { /* the time reply's ACK has gone */
+        if (d->clock_set_needed)
+            d->step = STEP_SET_SEND;
+        else {
+            link_done(d);
+            return 0;
+        }
+    } else {
         d->step = d->after_send;
-    if (d->step == STEP_SUBSCRIBE)
-        d->idx = 0;
+    }
     step(d);
     return 0;
 }
@@ -673,33 +717,82 @@ static void link_send(struct dev *d, size_t n, enum step next)
     link_send_chunk(d);
 }
 
+static time_t dt_to_unix(const struct kl_datetime *dt)
+{
+    struct tm tm = {
+        .tm_year = dt->year - 1900, .tm_mon = dt->month - 1, .tm_mday = dt->day,
+        .tm_hour = dt->hour, .tm_min = dt->minute, .tm_sec = dt->second,
+    };
+    return mktime(&tm); /* TZ is UTC (set in app_main) */
+}
+
+/* The DROP's time has arrived: set our clock from it, or decide to correct it. */
+static void on_drop_time(struct dev *d, const struct kl_packet *p)
+{
+    struct kl_datetime dt;
+    enum kl_dt_layout layout = KL_DT_UNKNOWN;
+
+    if (!kl_datetime_decode(p->data, p->size, &dt, &layout)) {
+        ESP_LOGW(TAG, "%s: time reply not understood", who(d));
+        return;
+    }
+    d->dt_layout = layout;
+    d->dt_len = (uint8_t)p->size;
+    if (!clock_is_set()) {
+        clock_set_utc(&dt);
+        EVENT(now_us(), d, EV_CLOCK, CLOCK_DROP, (int64_t)time(NULL), 0);
+        return;
+    }
+    if (!clock_is_accurate())
+        return;
+    int64_t utc = (clock_now_us() + S_US / 2) / S_US;
+    d->drop_off_s = (int64_t)dt_to_unix(&dt) - utc;
+    d->clock_checked = now_us();
+    d->clock_set_needed = d->drop_off_s >= CLOCK_TOLERANCE_S || d->drop_off_s <= -CLOCK_TOLERANCE_S;
+    if (!d->clock_set_needed)
+        ESP_LOGW(TAG, "%s: clock is right (within %d s)", who(d), CLOCK_TOLERANCE_S);
+}
+
+static void clock_was_set(struct dev *d)
+{
+    ESP_LOGW(TAG, "%s: clock was %lld s %s; set to UTC", who(d),
+             (long long)(d->drop_off_s < 0 ? -d->drop_off_s : d->drop_off_s),
+             d->drop_off_s < 0 ? "behind" : "ahead");
+    EVENT(now_us(), d, EV_DROP_CLOCK, d->drop_off_s, 0, 0);
+    d->drop_off_s = 0;
+    link_done(d);
+}
+
 static void on_link_frame(void *ctx, const uint8_t *payload, size_t n)
 {
     struct dev *d = ctx;
     struct kl_packet p;
-    struct kl_datetime dt;
 
-    if (d->st != ST_SETUP || (d->step != STEP_LINK_SEND && d->step != STEP_LINK_WAIT) ||
-        d->link_data_ready || d->link_nacked || !kl_packet_parse(payload, n, &p))
+    if (s_link_dev != d || !kl_packet_parse(payload, n, &p))
+        return;
+    bool getting = d->step == STEP_LINK_SEND || d->step == STEP_LINK_WAIT;
+    bool setting = d->step == STEP_SET_SEND || d->step == STEP_SET_WAIT;
+    if ((!getting && !setting) || d->link_nacked || (getting && d->link_data_ready))
         return;
     switch (p.type) {
     case KL_PKT_ACK:
         d->link_got_ack = true;
+        if (d->step == STEP_SET_WAIT) /* else on_link_write() finishes once the write is done */
+            clock_was_set(d);
         break;
     case KL_PKT_NACK:
         d->link_nacked = true;
-        if (d->step == STEP_LINK_WAIT) /* else on_link_write() skips once the write is done */
-            link_skip(d, "time query refused");
+        {
+            uint16_t reason;
+            d->nack_reason = kl_packet_nack_reason(&p, &reason) ? (uint8_t)reason : 0xFF;
+        }
+        if (d->step == STEP_LINK_WAIT || d->step == STEP_SET_WAIT)
+            link_skip(d, "refused"); /* else on_link_write() skips once the write is done */
         break;
     case KL_PKT_DATA:
-        if (kl_datetime_decode(p.data, p.size, &dt, NULL)) {
-            if (!clock_is_set()) {
-                clock_set_utc(&dt);
-                EVENT(now_us(), d, EV_CLOCK, CLOCK_DROP, (int64_t)time(NULL), 0);
-            }
-        } else {
-            ESP_LOGW(TAG, "%s: time reply not understood", who(d));
-        }
+        if (!getting)
+            break;
+        on_drop_time(d, &p);
         d->link_data_ready = true;
         if (d->step == STEP_LINK_WAIT) {
             d->step = STEP_LINK_ACK;
@@ -721,7 +814,14 @@ static int on_write(uint16_t conn, const struct ble_gatt_error *err,
             link_skip(d, "indications refused");
             return 0;
         }
-        d->step = STEP_LINK_SEND;
+        d->link_ok = true;
+        /* Read the DROP's clock: to set ours, or to correct its. */
+        if (clock_is_set() && !clock_is_accurate()) {
+            d->step = STEP_SUBSCRIBE;
+            d->idx = 0;
+        } else {
+            d->step = STEP_LINK_SEND;
+        }
     } else { /* STEP_SUBSCRIBE */
         if (err->status == 0)
             d->nsubscribed++;
@@ -780,12 +880,6 @@ static void step(struct dev *d)
         rc = ble_gattc_read_by_uuid(d->conn, 1, 0xFFFF, BLE_UUID16_DECLARE(0x2A25), on_serial, d);
         break;
     case STEP_MDS_SVC:
-        if (clock_is_set()) { /* only needed until the clock is set */
-            d->step = STEP_SUBSCRIBE;
-            d->idx = 0;
-            step(d);
-            return;
-        }
         rc = ble_gattc_disc_svc_by_uuid(d->conn, &s_mds_svc.u, on_svc, d);
         if (rc != 0) {
             link_skip(d, "service discovery failed");
@@ -814,18 +908,51 @@ static void step(struct dev *d)
         }
         break;
     case STEP_LINK_SEND:
+        if (s_link_dev && s_link_dev != d) {
+            d->step = STEP_SUBSCRIBE; /* another DROP's exchange is under way: skip */
+            if (d->st == ST_SETUP) {
+                d->idx = 0;
+                step(d);
+            } else {
+                d->step = STEP_DONE;
+            }
+            return;
+        }
+        s_link_dev = d;
         kl_hdlc_decoder_init(&s_dec);
         d->link_got_ack = d->link_data_ready = d->link_nacked = false;
+        d->clock_set_needed = false;
         d->link_deadline = now_us() + LINK_TIMEOUT_US;
         n = kl_command_frame(KL_CMD_GET_TIME, NULL, 0, d->tx, sizeof d->tx);
         link_send(d, n, STEP_LINK_WAIT);
         return;
     case STEP_LINK_WAIT:
+    case STEP_SET_WAIT:
         return; /* the reply, or the tick's timeout, moves on */
     case STEP_LINK_ACK:
         n = kl_ack_frame(0xFFFF, d->tx, sizeof d->tx);
-        link_send(d, n, STEP_SUBSCRIBE);
+        link_send(d, n, STEP_DONE); /* on_link_write() decides what follows */
         return;
+    case STEP_SET_SEND: {
+        /* The current UTC second, in the layout and length the DROP uses. */
+        uint8_t raw[16] = {0};
+        time_t t = (time_t)((clock_now_us() + S_US / 2) / S_US);
+        struct tm tm;
+        gmtime_r(&t, &tm);
+        struct kl_datetime dt = {
+            .year = (uint16_t)(tm.tm_year + 1900), .month = (uint8_t)(tm.tm_mon + 1),
+            .day = (uint8_t)tm.tm_mday, .hour = (uint8_t)tm.tm_hour,
+            .minute = (uint8_t)tm.tm_min, .second = (uint8_t)tm.tm_sec,
+        };
+        size_t len = d->dt_len < 7 ? 7 : d->dt_len > sizeof raw ? sizeof raw : d->dt_len;
+        kl_datetime_encode(&dt, d->dt_layout, raw);
+        d->link_got_ack = d->link_nacked = false;
+        d->nack_reason = 0;
+        d->link_deadline = now_us() + LINK_TIMEOUT_US;
+        n = kl_command_frame(KL_CMD_SET_TIME, raw, len, d->tx, sizeof d->tx);
+        link_send(d, n, STEP_SET_WAIT);
+        return;
+    }
     case STEP_SUBSCRIBE:
         while (d->idx < d->nmeas &&
                (!d->meas[d->idx].cccd ||
@@ -860,6 +987,8 @@ static void setup_begin(struct dev *d, uint16_t conn)
     d->settings_h = d->name_h = d->p2c_val = d->p2c_cccd = d->c2p_val = 0;
     d->nmeas = d->nsubscribed = d->nchr = d->idx = 0;
     d->tx_s = DEFAULT_TX_S;
+    d->link_ok = false;
+    d->clock_checked = 0;
     d->step = STEP_DISC_SVC;
     step(d);
 }
@@ -873,7 +1002,8 @@ static void on_notify(struct dev *d, const struct ble_gap_event *ev)
 
     if (ble_hs_mbuf_to_flat(ev->notify_rx.om, buf, sizeof buf, &n) != 0 && n == 0)
         return;
-    if (d->st == ST_SETUP && ev->notify_rx.attr_handle == d->p2c_val) {
+    if ((d->st == ST_SETUP || d->st == ST_WATCHING) && d->p2c_val &&
+        ev->notify_rx.attr_handle == d->p2c_val) {
         kl_hdlc_feed(&s_dec, buf, n, on_link_frame, d);
         return;
     }
@@ -954,6 +1084,16 @@ static struct dev *next_to_connect(int64_t now)
     return NULL;
 }
 
+static void link_timeout(struct dev *d, int64_t now)
+{
+    if (s_link_dev != d || now <= d->link_deadline)
+        return;
+    if (d->step == STEP_LINK_WAIT)
+        link_skip(d, d->link_got_ack ? "no time in the reply" : "no reply");
+    else if (d->step == STEP_SET_WAIT)
+        link_skip(d, "no reply");
+}
+
 static void tick(struct ble_npl_event *ev)
 {
     int64_t now = now_us();
@@ -970,11 +1110,18 @@ static void tick(struct ble_npl_event *ev)
                 d->term_reason = REASON_NO_READINGS;
                 ble_gap_terminate(d->conn, BLE_ERR_REM_USER_CONN_TERM);
             }
+            /* Check the DROP's clock once ours is accurate, then daily. */
+            if (d->step == STEP_DONE && d->link_ok && !s_link_dev && clock_is_accurate() &&
+                now - d->watch_start > 5 * S_US &&
+                (!d->clock_checked || now - d->clock_checked >= CLOCK_CHECK_US)) {
+                d->step = STEP_LINK_SEND;
+                step(d);
+            }
+            link_timeout(d, now);
             break;
         }
         case ST_SETUP:
-            if (d->step == STEP_LINK_WAIT && now > d->link_deadline)
-                link_skip(d, d->link_got_ack ? "no time in the reply" : "no reply");
+            link_timeout(d, now);
             break;
         case ST_LOST:
             if (!d->missed_said && now >= d->missed_due)
@@ -984,6 +1131,9 @@ static void tick(struct ble_npl_event *ev)
             break;
         }
     }
+
+    if (s_link_dev && s_link_dev->st != ST_SETUP && s_link_dev->st != ST_WATCHING)
+        s_link_dev = NULL; /* its connection went mid-exchange */
 
     report_tick(now);
 

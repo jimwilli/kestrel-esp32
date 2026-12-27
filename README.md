@@ -22,6 +22,9 @@ broker as CBOR, over Wi-Fi.
   fix; otherwise from NTP once Wi-Fi is up; failing both, from the first
   DROP's clock over LiNK; before any, times are counted from boot. While GPS
   time is fresh (30 min), NTP updates are logged but not applied.
+* Once the gateway's clock comes from NTP or GPS, each DROP's clock is
+  read over LiNK and, if it is off by 2 s or more, set to UTC; then again
+  every 24 hours and on each reconnection.
 * With a GPS receiver attached, each window carries the gateway's position,
   altitude, speed and course at its end (below).
 * Messages wait in RAM (up to 32 KB, oldest dropped first) while the broker
@@ -129,6 +132,7 @@ Events:
 | 10 | gave up | attempts, window s |
 | 11 | heard again: connecting | |
 | 12 | clock set | source (0 DROP, 1 NTP, 2 GPS with time pulse, 3 GPS without), Unix time |
+| 13 | DROP clock checked and off | DROP minus UTC s, result (0 set to UTC, 1 refused, 2 no reply), refusal reason |
 
 Reasons 0-255 are Bluetooth HCI error codes (8: signal lost, 19: closed by
 the device, 21: device powered off, 22: closed by the gateway, 62: could not
