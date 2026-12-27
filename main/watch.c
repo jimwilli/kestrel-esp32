@@ -203,9 +203,23 @@ static int drop_chr_id(const ble_uuid_t *u)
 
 /* ---------- scanning ---------- */
 
+/* A DROP is being set up (GATT discovery, LiNK, subscribing). */
+static bool setup_in_progress(void)
+{
+    for (int i = 0; i < CONFIG_KESTREL_MAX_DEVICES; i++)
+        if (s_devs[i].st == ST_SETUP)
+            return true;
+    return false;
+}
+
+/*
+ * Scan, except while connecting or setting up a DROP: setup is a burst of
+ * GATT traffic, and scanning on top of it starved Wi-Fi of air time (it lost
+ * the access point's beacons). The tick restarts the scan once setup is over.
+ */
 static void scan_start(void)
 {
-    if (!s_synced || s_connecting || ble_gap_disc_active())
+    if (!s_synced || s_connecting || setup_in_progress() || ble_gap_disc_active())
         return;
     struct ble_gap_disc_params p = {
         .itvl = 0x50, .window = 0x30, /* 50 ms every 80 ms: leaves air time for links */
