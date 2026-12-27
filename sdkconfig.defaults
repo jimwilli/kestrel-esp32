@@ -24,3 +24,8 @@ CONFIG_HTTPD_MAX_URI_LEN=1024
 # Room for up to 1 KB of extra WebSocket headers; the buffer is freed after connecting.
 CONFIG_WS_BUFFER_SIZE=2048
 CONFIG_WS_DYNAMIC_BUFFER=y
+# TLS buffers sized to each record and freed after the handshake, instead of
+# 20 KB held for the whole connection (setup mode left no 16 KB block free).
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y

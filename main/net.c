@@ -7,7 +7,9 @@
 
 #include "esp_event.h"
 #include "esp_crt_bundle.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_timer.h"
@@ -384,7 +386,7 @@ char *net_scan_json(void)
 /* ---------- testing settings ---------- */
 
 static volatile int s_test_code;
-static char s_test_detail[48];
+static char s_test_detail[120];
 
 static void test_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -397,8 +399,12 @@ static void test_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         if (e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
             s_test_code = e->error_handle->connect_return_code;
         } else if (e->error_handle->esp_tls_last_esp_err) {
-            snprintf(s_test_detail, sizeof s_test_detail, "%s",
-                     esp_err_to_name(e->error_handle->esp_tls_last_esp_err));
+            snprintf(s_test_detail, sizeof s_test_detail, "%s (TLS -0x%04X; free memory %u KB, "
+                     "largest block %u KB)",
+                     esp_err_to_name(e->error_handle->esp_tls_last_esp_err),
+                     (unsigned)-e->error_handle->esp_tls_stack_err,
+                     (unsigned)(esp_get_free_heap_size() / 1024),
+                     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024));
         } else if (e->error_handle->esp_transport_sock_errno) {
             snprintf(s_test_detail, sizeof s_test_detail, "socket error %d",
                      e->error_handle->esp_transport_sock_errno);

@@ -10,6 +10,7 @@
 
 #include "cbor.h"
 #include "config.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -810,8 +811,9 @@ static void print_console(void)
     }
     if (dropped)
         tprintf(&t, ",\"dropped\":%u", dropped);
-    tprintf(&t, ",\"free_heap\":%u,\"min_free_heap\":%u}\n", (unsigned)esp_get_free_heap_size(),
-            (unsigned)esp_get_minimum_free_heap_size());
+    tprintf(&t, ",\"free_heap\":%u,\"min_free_heap\":%u,\"largest_free_block\":%u}\n",
+            (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
     free(items);
     if (t.full) {
         ESP_LOGW(TAG, "report too large to print");
