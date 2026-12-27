@@ -151,6 +151,7 @@ void config_load(void)
 {
     nvs_handle_t h;
     size_t n = 0;
+    bool converted = false;
     union {
         struct stored v3;
         struct stored_v2 v2;
@@ -168,6 +169,7 @@ void config_load(void)
         } else if (n == sizeof s->v2 && s->v2.version == 2) {
             memcpy(&g_cfg, &s->v2.c, offsetof(struct config, sample_s));
             ESP_LOGW(TAG, "settings converted from version 2");
+            converted = true;
         } else if (n == sizeof s->v1 && s->v1.version == 1) {
             struct config_v1 *o = &s->v1.c;
             memcpy(&g_cfg, o, offsetof(struct config_v1, cf_id));
@@ -179,6 +181,7 @@ void config_load(void)
                 g_cfg.hdr_secret = 1u << 1;
             }
             ESP_LOGW(TAG, "settings converted from version 1");
+            converted = true;
         } else {
             ESP_LOGW(TAG, "saved settings are from another version; using defaults");
         }
@@ -196,6 +199,8 @@ void config_load(void)
     }
     free(s);
     nvs_close(h);
+    if (converted && g_cfg.configured && config_save(&g_cfg) != ESP_OK)
+        ESP_LOGW(TAG, "converted settings could not be saved");
 }
 
 esp_err_t config_save(const struct config *c)
