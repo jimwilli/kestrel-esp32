@@ -16,8 +16,12 @@ broker as CBOR, over Wi-Fi.
   not arrive. The firmware then tries to reconnect every 5 minutes for
   3 hours, recording each attempt and its result. After 3 hours it stops
   trying until the DROP is heard advertising again.
-* Time comes from NTP once Wi-Fi is up; until then, from the first DROP's
-  clock over LiNK; before either, times are counted from boot.
+* Time comes from GPS (to microseconds with the time pulse) when there is a
+  fix; otherwise from NTP once Wi-Fi is up; failing both, from the first
+  DROP's clock over LiNK; before any, times are counted from boot. While GPS
+  time is fresh (30 min), NTP updates are logged but not applied.
+* With a GPS receiver attached, each window carries the gateway's position,
+  altitude, speed and course at its end (below).
 * Messages wait in RAM (up to 32 KB, oldest dropped first) while the broker
   cannot be reached. With QoS 1 a message is removed only once the broker
   acknowledges it.
@@ -85,6 +89,7 @@ A map with small integer keys:
 | 6 | readings: rows of `[offset s, value, value, ...]`; `null` where a reading is not valid |
 | 7 | events: rows of `[offset s, code, args...]` (below) |
 | 10 | messages dropped for lack of memory (only if any) |
+| 11 | the gateway's GPS at the window end (only if the GPS is enabled; below) |
 
 Offsets are seconds from the window start (negative for times before it).
 Values are the raw integers the DROP sends; divide by the scale:
@@ -120,12 +125,49 @@ Events:
 | 9 | reconnected | attempt (0: on hearing it), of, seconds away |
 | 10 | gave up | attempts, window s |
 | 11 | heard again: connecting | |
-| 12 | clock set | source (0 DROP, 1 NTP), Unix time |
+| 12 | clock set | source (0 DROP, 1 NTP, 2 GPS with time pulse, 3 GPS without), Unix time |
 
 Reasons 0-255 are Bluetooth HCI error codes (8: signal lost, 19: closed by
 the device, 21: device powered off, 22: closed by the gateway, 62: could not
 connect). Others: 256 not found, 257 no readings, 258 setup failed, 259 all
 connections in use, 260 other error.
+
+## GPS
+
+A u-blox receiver (tested with a NEO-7M) on UART1. On a XIAO ESP32-C3:
+
+| ESP32-C3 | GPS |
+|---|---|
+| D6 (GPIO21, TX) | RXD |
+| D7 (GPIO20, RX) | TXD |
+| D10 (GPIO10) | PPS |
+
+The baud rate is found by listening (9600 first). At start the receiver is
+asked for its version and set to send RMC, GGA and GSA each second and GSV
+every 5 s; the first NMEA lines are echoed to the console, and while there
+is no fix a status line each minute gives the satellites in view and their
+best signal. The ESP32's boot ROM prints on GPIO21 at reset; the receiver
+ignores it.
+
+Key 11 of the CBOR message is a map:
+
+| Key | Contents |
+|---|---|
+| 0 | state: 0 no data from the receiver, 1 no fix, 2 2D fix, 3 3D fix |
+| 1 | when the position was measured, offset s from the window start (old if the fix was lost) |
+| 2 | latitude, degrees x 10^7 (north positive) |
+| 3 | longitude, degrees x 10^7 (east positive) |
+| 4 | altitude above mean sea level, feet (3D fix only) |
+| 5 | speed over ground, tenths of a knot |
+| 6 | course over ground, tenths of a degree true (only when known) |
+| 7 | satellites used |
+| 8 | satellites in view |
+| 12 | satellites in view with a signal |
+| 9 | HDOP x 10 (only when known) |
+| 10 | time pulses in the window (60 when locked) |
+
+Keys 1 to 6 appear once a position has been obtained. The console JSON has
+the same as a `gps` object in ordinary units.
 
 ## Build and flash
 
@@ -137,7 +179,8 @@ ESP-IDF v6.1. Any ESP32 with Bluetooth LE and Wi-Fi (ESP32, -S3, -C3, -C5,
     idf.py -p /dev/ttyACM0 flash monitor
 
 `idf.py menuconfig` → *Kestrel DROP watcher*: console units, default report
-interval, retry interval and window, the setup button's GPIO (9 on C3).
+interval, retry interval and window, the setup button's GPIO (9 on C3),
+and the GPS (on or off, UART, pins, first baud rate).
 
 ## Layout
 
@@ -145,6 +188,7 @@ interval, retry interval and window, the setup button's GPIO (9 on C3).
     main/report.c       report windows: CBOR for MQTT, JSON for the console
     main/net.c          Wi-Fi, NTP, MQTT and its send queue
     main/setup.c        setup access point, settings page, setup button
+    main/gps.c          GPS receiver: NMEA, UBX set-up, time pulse
     main/config.c       settings in NVS
     main/cbor.c         CBOR encoder
     components/kestrel  LiNK framing, checksum and DROP profile (shared with

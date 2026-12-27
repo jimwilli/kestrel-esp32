@@ -693,8 +693,10 @@ static void on_link_frame(void *ctx, const uint8_t *payload, size_t n)
         break;
     case KL_PKT_DATA:
         if (kl_datetime_decode(p.data, p.size, &dt, NULL)) {
-            clock_set_utc(&dt);
-            EVENT(now_us(), d, EV_CLOCK, 0, (int64_t)time(NULL), 0);
+            if (!clock_is_set()) {
+                clock_set_utc(&dt);
+                EVENT(now_us(), d, EV_CLOCK, CLOCK_DROP, (int64_t)time(NULL), 0);
+            }
         } else {
             ESP_LOGW(TAG, "%s: time reply not understood", who(d));
         }

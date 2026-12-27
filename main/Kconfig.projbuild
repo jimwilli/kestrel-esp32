@@ -43,4 +43,42 @@ menu "Kestrel DROP watcher"
         default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32H2
         default 0
 
+    config KESTREL_GPS
+        bool "GPS receiver (u-blox NMEA) on a UART"
+        default y
+        help
+            Reads time, position, altitude, speed and course from a GPS
+            receiver each report window, and sets the clock from GPS time.
+
+    if KESTREL_GPS
+
+    config KESTREL_GPS_UART
+        int "UART for the GPS"
+        range 1 2
+        default 1
+
+    config KESTREL_GPS_TX_GPIO
+        int "GPIO to the GPS RXD"
+        range 0 48
+        default 21 if IDF_TARGET_ESP32C3
+        default 17
+
+    config KESTREL_GPS_RX_GPIO
+        int "GPIO from the GPS TXD"
+        range 0 48
+        default 20 if IDF_TARGET_ESP32C3
+        default 16
+
+    config KESTREL_GPS_PPS_GPIO
+        int "GPIO from the GPS PPS (time pulse); -1 for none"
+        range -1 48
+        default 10 if IDF_TARGET_ESP32C3
+        default -1
+
+    config KESTREL_GPS_BAUD
+        int "GPS baud rate tried first (others are tried too)"
+        default 9600
+
+    endif
+
 endmenu

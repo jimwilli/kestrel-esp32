@@ -28,7 +28,15 @@ enum ev_code {
     EV_RECONNECTED = 9,       /* a: attempt (0: on hearing it), b: of, c: seconds away */
     EV_GAVE_UP = 10,          /* a: attempts, b: window s */
     EV_HEARD_AGAIN = 11,      /* heard advertising after giving up; connecting */
-    EV_CLOCK = 12,            /* a: source (0 DROP, 1 NTP), b: Unix time */
+    EV_CLOCK = 12,            /* a: source (enum clock_source), b: Unix time */
+};
+
+/* Where the clock was set from, as sent in EV_CLOCK. Do not renumber. */
+enum clock_source {
+    CLOCK_DROP = 0,
+    CLOCK_NTP = 1,
+    CLOCK_GPS_PPS = 2, /* GPS time at the time pulse: within microseconds */
+    CLOCK_GPS = 3,     /* GPS time from NMEA alone: within about a second */
 };
 
 /* Reasons: 0-255 are Bluetooth HCI error codes; these are our own. */
@@ -53,6 +61,8 @@ void report_init(void);
 bool clock_is_set(void);
 void clock_set_utc(const struct kl_datetime *dt); /* from a DROP */
 void clock_set_from_system(void);                 /* system time was just set (NTP) */
+/* GPS: unix_us was the UTC time at esp_timer time mono_us. */
+void clock_set_gps(int64_t unix_us, int64_t mono_us, bool pps);
 void format_ts(int64_t mono_us, char out[TS_LEN]);
 
 const char *reason_text(int reason, char *buf, size_t n);

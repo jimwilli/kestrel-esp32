@@ -17,6 +17,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "kestrel/units.h"
+#include "gps.h"
 #include "net.h"
 #include "sdkconfig.h"
 
@@ -34,7 +35,14 @@ static const char *TAG = "report";
 static portMUX_TYPE s_clock_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_clock_set;
 static int64_t s_offset_us;      /* Unix time (us) minus esp_timer time */
-static volatile bool s_ntp_synced; /* set by the SNTP callback, handled in report_tick() */
+static int s_clock_src = -1;     /* enum clock_source, or -1 */
+static int64_t s_gps_set;        /* esp_timer time the GPS last set the clock */
+/* Set by clock changes in other tasks, handled in report_tick(). */
+static volatile int s_clock_event = -1; /* source to report, or -1 */
+static volatile bool s_realign;
+
+#define GPS_REFRESH_US (10 * 60 * S_US) /* how often GPS time is applied again */
+#define GPS_FRESH_US (30 * 60 * S_US)   /* NTP is ignored this long after GPS time */
 
 static int64_t window_us(void) { return (int64_t)g_cfg.report_s * S_US; }
 
@@ -49,21 +57,33 @@ static int64_t offset(void)
     return o;
 }
 
-static void set_offset_from_system(void)
+/* report: whether report_tick() records the change (watch.c records DROP's itself). */
+static void set_offset(int64_t o, int src, bool report)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    int64_t o = (int64_t)tv.tv_sec * S_US + tv.tv_usec - esp_timer_get_time();
     portENTER_CRITICAL(&s_clock_lock);
     s_offset_us = o;
     s_clock_set = true;
     portEXIT_CRITICAL(&s_clock_lock);
+    if (report && src != s_clock_src)
+        s_clock_event = src;
+    s_clock_src = src;
+    s_realign = true;
+}
+
+static void set_offset_from_system(int src, bool report)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    set_offset((int64_t)tv.tv_sec * S_US + tv.tv_usec - esp_timer_get_time(), src, report);
 }
 
 static void window_align(void);
 
+/* From a DROP: only until something better sets the clock. */
 void clock_set_utc(const struct kl_datetime *dt)
 {
+    if (s_clock_set)
+        return;
     struct tm tm = {
         .tm_year = dt->year - 1900, .tm_mon = dt->month - 1, .tm_mday = dt->day,
         .tm_hour = dt->hour, .tm_min = dt->minute, .tm_sec = dt->second,
@@ -71,14 +91,48 @@ void clock_set_utc(const struct kl_datetime *dt)
     struct timeval tv = {.tv_sec = mktime(&tm)}; /* TZ is UTC (set in app_main) */
 
     settimeofday(&tv, NULL);
-    set_offset_from_system();
-    window_align();
+    set_offset_from_system(CLOCK_DROP, false);
 }
 
+/* SNTP has set the system time. GPS time, while fresh, takes precedence. */
 void clock_set_from_system(void)
 {
-    set_offset_from_system();
-    s_ntp_synced = true;
+    if ((s_clock_src == CLOCK_GPS_PPS || s_clock_src == CLOCK_GPS) &&
+        esp_timer_get_time() - s_gps_set < GPS_FRESH_US) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        int64_t d = (int64_t)tv.tv_sec * S_US + tv.tv_usec - (esp_timer_get_time() + offset());
+        ESP_LOGW(TAG, "NTP time differs from GPS time by %lld ms; keeping GPS time",
+                 (long long)(d / 1000));
+        /* Put the system time back on GPS time. */
+        int64_t u = esp_timer_get_time() + offset();
+        struct timeval g = {.tv_sec = u / S_US, .tv_usec = u % S_US};
+        settimeofday(&g, NULL);
+        return;
+    }
+    set_offset_from_system(CLOCK_NTP, false);
+    s_clock_event = CLOCK_NTP; /* every NTP sync is reported */
+}
+
+void clock_set_gps(int64_t unix_us, int64_t mono_us, bool pps)
+{
+    int src = pps ? CLOCK_GPS_PPS : CLOCK_GPS;
+    int64_t now = esp_timer_get_time();
+    bool gps_now = s_clock_src == CLOCK_GPS_PPS || s_clock_src == CLOCK_GPS;
+
+    /* NMEA alone does not replace pulse-timed GPS while that is fresh. */
+    if (!pps && s_clock_src == CLOCK_GPS_PPS && now - s_gps_set < GPS_FRESH_US)
+        return;
+    if (gps_now && src == s_clock_src && now - s_gps_set < GPS_REFRESH_US)
+        return;
+    int64_t o = unix_us - mono_us;
+    if (s_clock_set && gps_now)
+        ESP_LOGD(TAG, "GPS clock correction %lld us", (long long)(o - offset()));
+    set_offset(o, src, true);
+    s_gps_set = now;
+    int64_t u = now + o;
+    struct timeval tv = {.tv_sec = u / S_US, .tv_usec = u % S_US};
+    settimeofday(&tv, NULL);
 }
 
 void format_ts(int64_t mono, char out[TS_LEN])
@@ -161,6 +215,11 @@ static int s_ngev;
 static uint32_t s_seq;
 static int64_t s_start, s_end;
 static QueueHandle_t s_printq;
+
+/* GPS at the end of the window. */
+static bool s_gps_on;
+static struct gps_info s_gps;
+static uint32_t s_gps_pps_prev, s_gps_pps; /* pulses in this window */
 
 static void window_align(void)
 {
@@ -302,10 +361,54 @@ static int event_nargs(uint8_t code)
     }
 }
 
+/* Key 11: the gateway's GPS at the end of the window. */
+static void encode_gps(struct cbor *c)
+{
+    const struct gps_info *g = &s_gps;
+    bool pos = g->have_pos, moving = pos && g->course_dd >= 0;
+    int keys = 5 + (pos ? 4 : 0) + (pos && g->have_alt ? 1 : 0) + (moving ? 1 : 0) +
+               (g->hdop_x10 ? 1 : 0);
+
+    cbor_uint(c, 11);
+    cbor_map(c, keys);
+    cbor_uint(c, 0);
+    cbor_uint(c, g->state);
+    if (pos) {
+        cbor_uint(c, 1); /* when the position was measured: offset from window start, s */
+        cbor_int(c, off_s(g->fix_mono));
+        cbor_uint(c, 2);
+        cbor_int(c, g->lat_e7);
+        cbor_uint(c, 3);
+        cbor_int(c, g->lon_e7);
+        if (g->have_alt) {
+            cbor_uint(c, 4);
+            cbor_int(c, g->alt_ft);
+        }
+        cbor_uint(c, 5);
+        cbor_int(c, g->speed_dkn);
+        if (moving) {
+            cbor_uint(c, 6);
+            cbor_int(c, g->course_dd);
+        }
+    }
+    cbor_uint(c, 7);
+    cbor_uint(c, g->sats_used);
+    cbor_uint(c, 8);
+    cbor_uint(c, g->sats_view);
+    cbor_uint(c, 12);
+    cbor_uint(c, g->sats_heard);
+    if (g->hdop_x10) {
+        cbor_uint(c, 9);
+        cbor_uint(c, g->hdop_x10);
+    }
+    cbor_uint(c, 10);
+    cbor_uint(c, s_gps_pps);
+}
+
 static void encode_device(struct cbor *c, const struct wdev *w)
 {
     bool clock = s_clock_set;
-    int keys = 8 + (w->name[0] ? 1 : 0) + (w->dropped ? 1 : 0);
+    int keys = 8 + (w->name[0] ? 1 : 0) + (w->dropped ? 1 : 0) + (s_gps_on ? 1 : 0);
 
     cbor_map(c, keys);
     cbor_uint(c, 0);
@@ -369,11 +472,13 @@ static void encode_device(struct cbor *c, const struct wdev *w)
         cbor_uint(c, 10);
         cbor_uint(c, w->dropped);
     }
+    if (s_gps_on)
+        encode_gps(c);
 }
 
 static void publish_device(const struct wdev *w)
 {
-    size_t cap = 64 + 64 + (size_t)w->ncols * 3 + (size_t)w->nrows * (4 + w->ncols * 3) +
+    size_t cap = 64 + 64 + 80 + (size_t)w->ncols * 3 + (size_t)w->nrows * (4 + w->ncols * 3) +
                  (size_t)w->nevs * 24;
     uint8_t *buf = malloc(cap);
     struct cbor c;
@@ -547,8 +652,12 @@ static void event_text(const struct event *e, const struct wdev *w, char *out, s
         snprintf(out, n, "heard advertising again; connecting");
         break;
     case EV_CLOCK:
-        if (e->a == 1)
+        if (e->a == CLOCK_NTP)
             snprintf(out, n, "clock set from NTP server %s", g_cfg.ntp);
+        else if (e->a == CLOCK_GPS_PPS)
+            snprintf(out, n, "clock set from GPS time and time pulse");
+        else if (e->a == CLOCK_GPS)
+            snprintf(out, n, "clock set from GPS time (no time pulse; within about a second)");
         else
             snprintf(out, n, "clock set from this DROP");
         break;
@@ -642,6 +751,26 @@ static void print_console(void)
         }
     }
     tprintf(&t, "]");
+    if (s_gps_on) {
+        static const char *st[] = {"no data", "no fix", "2D fix", "3D fix"};
+        const struct gps_info *g = &s_gps;
+        tprintf(&t, ",\"gps\":{\"state\":\"%s\"", st[g->state & 3]);
+        if (g->have_pos) {
+            format_ts(g->fix_mono, ts);
+            tprintf(&t, ",\"fix_time\":\"%s\",\"latitude\":%.7f,\"longitude\":%.7f", ts,
+                    g->lat_e7 / 1e7, g->lon_e7 / 1e7);
+            if (g->have_alt)
+                tprintf(&t, ",\"altitude_ft\":%ld", (long)g->alt_ft);
+            tprintf(&t, ",\"speed_kn\":%.1f", g->speed_dkn / 10.0);
+            if (g->course_dd >= 0)
+                tprintf(&t, ",\"course_deg\":%.1f", g->course_dd / 10.0);
+        }
+        tprintf(&t, ",\"satellites_used\":%u,\"satellites_in_view\":%u,"
+                "\"satellites_heard\":%u", g->sats_used, g->sats_view, g->sats_heard);
+        if (g->hdop_x10)
+            tprintf(&t, ",\"hdop\":%.1f", g->hdop_x10 / 10.0);
+        tprintf(&t, ",\"time_pulses\":%lu}", (unsigned long)s_gps_pps);
+    }
     if (dropped)
         tprintf(&t, ",\"dropped\":%u", dropped);
     tprintf(&t, ",\"free_heap\":%u,\"min_free_heap\":%u}\n", (unsigned)esp_get_free_heap_size(),
@@ -675,15 +804,21 @@ static void printer_task(void *arg)
 
 void report_tick(int64_t now)
 {
-    if (s_ntp_synced) {
-        s_ntp_synced = false;
+    if (s_realign) {
+        s_realign = false;
         window_align();
-        struct timeval tv;
-        gettimeofday(&tv, NULL);
-        report_event(now, NULL, EV_CLOCK, 1, tv.tv_sec, 0);
+    }
+    int ev = s_clock_event;
+    if (ev >= 0) {
+        s_clock_event = -1;
+        report_event(now, NULL, EV_CLOCK, ev, (now + offset() + S_US / 2) / S_US, 0);
     }
     if (now < s_end)
         return;
+
+    s_gps_on = gps_get(&s_gps);
+    s_gps_pps = s_gps.pps - s_gps_pps_prev;
+    s_gps_pps_prev = s_gps.pps;
 
     for (int s = 0; s < SLOTS; s++)
         if (s_w[s].used && (s_w[s].nrows || s_w[s].nevs))

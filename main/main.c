@@ -8,6 +8,7 @@
 
 #include "config.h"
 #include "esp_log.h"
+#include "gps.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 #include "net.h"
@@ -44,6 +45,7 @@ void app_main(void)
     report_init();
     net_init();
     setup_init();
+    gps_init();
 
     err = nimble_port_init();
     if (err != ESP_OK) {
