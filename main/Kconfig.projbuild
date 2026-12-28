@@ -46,6 +46,7 @@ menu "Kestrel DROP watcher"
         int "GPIO of the setup button (held 3 s; active low)"
         range 0 48
         default 9 if IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C6 || IDF_TARGET_ESP32H2
+        default 28 if IDF_TARGET_ESP32C5
         default 0
 
     config KESTREL_GPS
@@ -66,18 +67,21 @@ menu "Kestrel DROP watcher"
         int "GPIO to the GPS RXD"
         range 0 48
         default 21 if IDF_TARGET_ESP32C3
+        default 24 if IDF_TARGET_ESP32C5
         default 17
 
     config KESTREL_GPS_RX_GPIO
         int "GPIO from the GPS TXD"
         range 0 48
         default 20 if IDF_TARGET_ESP32C3
+        default 23 if IDF_TARGET_ESP32C5
         default 16
 
     config KESTREL_GPS_PPS_GPIO
         int "GPIO from the GPS PPS (time pulse); -1 for none"
         range -1 48
         default 10 if IDF_TARGET_ESP32C3
+        default 4 if IDF_TARGET_ESP32C5
         default -1
 
     config KESTREL_GPS_BAUD

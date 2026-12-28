@@ -1,1 +1,16 @@
 CONFIG_BT_LE_MAX_CONNECTIONS=4
+
+# ESP32-C5HR8: 16 MB flash, 8 MB PSRAM in the package.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_c5.csv"
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=n
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_SPEED_80M=y
+# TLS buffers stay in internal RAM: PSRAM on rev v1.0 chips is never encrypted.
+
+# OTA updates: a new image runs on trial until it reaches the MQTT broker;
+# if it restarts first, the bootloader returns to the previous one.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
