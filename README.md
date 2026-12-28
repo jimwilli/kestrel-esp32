@@ -26,7 +26,9 @@ broker as CBOR, over Wi-Fi.
   read over LiNK and, if it is off by 2 s or more, set to UTC; then again
   every 24 hours and on each reconnection.
 * With a GPS receiver attached, each window carries the gateway's position,
-  altitude, speed and course at its end (below).
+  altitude, speed and course at its end (below). A window in which no DROP
+  had a reading or event still sends the position, in a message of the
+  gateway's own, as long as the GPS has a fix.
 * Messages wait in RAM (up to 32 KB, oldest dropped first) while the broker
   cannot be reached. With QoS 1 a message is removed only once the broker
   acknowledges it.
@@ -73,6 +75,8 @@ board can read them.
 ## MQTT topics
 
 * `<prefix>/<DROP serial>`: one CBOR message per DROP per window (below).
+* `<prefix>/<gateway id>`: the gateway's position, for a window with no DROP
+  message: the same CBOR map with only keys 0, 1 (or 8), 2, 4 and 11.
 * `<prefix>/gateway/<gateway id>/status`: `online` when connected; the broker
   publishes `offline` (last will) if the gateway disappears. Retained.
 

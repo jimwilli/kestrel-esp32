@@ -430,15 +430,10 @@ static void encode_gps(struct cbor *c)
     cbor_uint(c, s_gps_pps);
 }
 
-static void encode_device(struct cbor *c, const struct wdev *w)
+/* Keys 1 (or 8) and 2: when the window started, and its length. */
+static void encode_window(struct cbor *c)
 {
-    bool clock = s_clock_set;
-    int keys = 8 + (w->name[0] ? 1 : 0) + (w->dropped ? 1 : 0) + (s_gps_on ? 1 : 0);
-
-    cbor_map(c, keys);
-    cbor_uint(c, 0);
-    cbor_uint(c, CBOR_VERSION);
-    if (clock) {
+    if (s_clock_set) {
         cbor_uint(c, 1); /* window start, Unix seconds */
         cbor_int(c, (s_start + offset() + S_US / 2) / S_US);
     } else {
@@ -447,6 +442,16 @@ static void encode_device(struct cbor *c, const struct wdev *w)
     }
     cbor_uint(c, 2);
     cbor_uint(c, (uint64_t)((s_end - s_start + S_US / 2) / S_US));
+}
+
+static void encode_device(struct cbor *c, const struct wdev *w)
+{
+    int keys = 8 + (w->name[0] ? 1 : 0) + (w->dropped ? 1 : 0) + (s_gps_on ? 1 : 0);
+
+    cbor_map(c, keys);
+    cbor_uint(c, 0);
+    cbor_uint(c, CBOR_VERSION);
+    encode_window(c);
     cbor_uint(c, 3);
     cbor_uint(c, w->model);
     cbor_uint(c, 4);
@@ -523,6 +528,29 @@ static void publish_device(const struct wdev *w)
         net_publish(topic, buf, c.len);
     }
     free(buf);
+}
+
+/* The gateway's own position, for a window in which no DROP had anything to say. */
+static void publish_position(void)
+{
+    uint8_t buf[160];
+    struct cbor c;
+    char topic[CFG_STR + 32];
+
+    cbor_init(&c, buf, sizeof buf);
+    cbor_map(&c, 5);
+    cbor_uint(&c, 0);
+    cbor_uint(&c, CBOR_VERSION);
+    encode_window(&c);
+    cbor_uint(&c, 4);
+    cbor_text(&c, gateway_id());
+    encode_gps(&c);
+    if (c.overflow) {
+        ESP_LOGE(TAG, "position did not fit in %u bytes", (unsigned)sizeof buf);
+        return;
+    }
+    snprintf(topic, sizeof topic, "%s/%s", g_cfg.topic, gateway_id());
+    net_publish(topic, buf, c.len);
 }
 
 /* ---------- console JSON ---------- */
@@ -859,9 +887,16 @@ void report_tick(int64_t now)
     s_gps_pps = s_gps.pps - s_gps_pps_prev;
     s_gps_pps_prev = s_gps.pps;
 
+    bool sent = false;
     for (int s = 0; s < SLOTS; s++)
-        if (s_w[s].used && (s_w[s].nrows || s_w[s].nevs))
+        if (s_w[s].used && (s_w[s].nrows || s_w[s].nevs)) {
             publish_device(&s_w[s]);
+            sent = true;
+        }
+    /* The position goes out every window, with or without a DROP. Not an old one:
+     * that would look like a gateway standing still. */
+    if (!sent && s_gps_on && s_gps.have_pos && s_gps.state >= GPS_FIX_2D)
+        publish_position();
     if (g_cfg.console_json)
         print_console();
 
