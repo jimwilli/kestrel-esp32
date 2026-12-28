@@ -492,6 +492,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         band_apply(&g_cfg);
+        scan_params_apply(); /* needs Wi-Fi started, and before the first scan */
         if (g_cfg.configured && g_cfg.wifi_ssid[0])
             join();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
@@ -800,7 +801,6 @@ void net_init(void)
     if (g_cfg.configured)
         sta_config_apply(&g_cfg);
     ESP_ERROR_CHECK(esp_wifi_start());
-    scan_params_apply();
     xTaskCreate(publisher_task, "mqtt_out", 4096, NULL, 2, &s_pub_task);
 }
 
