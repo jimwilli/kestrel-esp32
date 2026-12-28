@@ -46,7 +46,7 @@ static char s_ssid[33];
 static struct config s_test_cfg;
 static volatile int s_test_state; /* 0 idle, 1 running, 2 done */
 static volatile bool s_test_ok;
-static char s_test_msg[256];
+static char s_test_msg[320];
 
 /* ---------- DNS: every name resolves to the setup page ---------- */
 

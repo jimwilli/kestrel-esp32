@@ -280,6 +280,10 @@ static void sta_config_apply(const struct config *c)
     memcpy(w.sta.password, c->wifi_pass, strnlen(c->wifi_pass, sizeof w.sta.password));
     w.sta.threshold.authmode = c->wifi_pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
     w.sta.pmf_cfg.capable = true;
+    /* Several access points can share the name: scan every channel and join the strongest,
+       not the first one heard. */
+    w.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+    w.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     esp_wifi_set_config(WIFI_IF_STA, &w);
 }
 
@@ -316,8 +320,15 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_backoff_s = 2;
         if (s_testing)
             return;
-        ESP_LOGW(TAG, "Wi-Fi connected to %s, address " IPSTR, g_cfg.wifi_ssid,
-                 IP2STR(&e->ip_info.ip));
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+            ESP_LOGW(TAG, "Wi-Fi connected to %s (access point %02x:%02x:%02x:%02x:%02x:%02x, "
+                     "channel %u, %d dBm), address " IPSTR, g_cfg.wifi_ssid, ap.bssid[0],
+                     ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
+                     ap.primary, ap.rssi, IP2STR(&e->ip_info.ip));
+        else
+            ESP_LOGW(TAG, "Wi-Fi connected to %s, address " IPSTR, g_cfg.wifi_ssid,
+                     IP2STR(&e->ip_info.ip));
         if (!s_sntp_started && g_cfg.ntp[0]) {
             esp_sntp_config_t sc = ESP_NETIF_SNTP_DEFAULT_CONFIG(g_cfg.ntp);
             sc.sync_cb = on_time_sync;
@@ -386,7 +397,7 @@ char *net_scan_json(void)
 /* ---------- testing settings ---------- */
 
 static volatile int s_test_code;
-static char s_test_detail[120];
+static char s_test_detail[160];
 
 static void test_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
@@ -398,16 +409,17 @@ static void test_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (id == MQTT_EVENT_ERROR) {
         if (e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
             s_test_code = e->error_handle->connect_return_code;
-        } else if (e->error_handle->esp_tls_last_esp_err) {
-            snprintf(s_test_detail, sizeof s_test_detail, "%s (TLS -0x%04X; free memory %u KB, "
-                     "largest block %u KB)",
-                     esp_err_to_name(e->error_handle->esp_tls_last_esp_err),
-                     (unsigned)-e->error_handle->esp_tls_stack_err,
+        } else if (e->error_handle->esp_tls_last_esp_err ||
+                   e->error_handle->esp_transport_sock_errno) {
+            int en = e->error_handle->esp_transport_sock_errno;
+            snprintf(s_test_detail, sizeof s_test_detail,
+                     "%s (TLS -0x%04X; socket error %d%s%s; free memory %u KB, largest block %u KB)",
+                     e->error_handle->esp_tls_last_esp_err
+                         ? esp_err_to_name(e->error_handle->esp_tls_last_esp_err) : "connection failed",
+                     (unsigned)-e->error_handle->esp_tls_stack_err, en, en ? ": " : "",
+                     en ? strerror(en) : "",
                      (unsigned)(esp_get_free_heap_size() / 1024),
                      (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024));
-        } else if (e->error_handle->esp_transport_sock_errno) {
-            snprintf(s_test_detail, sizeof s_test_detail, "socket error %d",
-                     e->error_handle->esp_transport_sock_errno);
         }
         xEventGroupSetBits(s_ev, BIT_TEST_FAIL);
     } else if (id == MQTT_EVENT_DISCONNECTED) {
@@ -460,6 +472,13 @@ bool net_test(const struct config *c, char *msg, size_t n)
             vTaskDelay(pdMS_TO_TICKS(1000));
             break;
         }
+    }
+    if (joined) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+            ESP_LOGW(TAG, "test: joined access point %02x:%02x:%02x:%02x:%02x:%02x, channel %u, "
+                     "%d dBm", ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4],
+                     ap.bssid[5], ap.primary, ap.rssi);
     }
     if (!joined) {
         if (reason)
