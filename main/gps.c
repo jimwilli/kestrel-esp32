@@ -1,16 +1,20 @@
 /*
- * GPS receiver on a UART.
+ * GPS receiver (u-blox 7, such as a NEO-7M) on a UART, in UBX protocol.
  *
- * The receiver's baud rate is found by listening for valid NMEA at each
- * likely rate. It is then asked for its version (UBX MON-VER) and set to
- * send only the sentences used here: RMC and GGA each second, GSA each
- * second, GSV every 5 s. These settings are not saved in the receiver, so
- * they are sent again whenever it is found (after power loss, say).
+ * The receiver keeps no settings across a power cycle, so it is set up
+ * whenever it is found: at start, and after it has gone quiet. It is found by
+ * listening at each likely baud rate for a valid UBX message or NMEA
+ * sentence (115200 first: the ESP32 may have restarted while the receiver
+ * kept its settings; then 9600, its power-on default). It is then set to:
  *
- * The time pulse marks the start of each UTC second; the RMC sentence that
- * follows names that second. Together they set the clock to within a few
- * microseconds. Without the pulse the clock is set from RMC alone (to
- * within about half a second).
+ *   - UART1 at CONFIG_KESTREL_GPS_BAUD, UBX in and out (no NMEA)  CFG-PRT
+ *   - dynamic platform model CONFIG_KESTREL_GPS_DYN_MODEL         CFG-NAV5
+ *     (6: airborne <1g), read back to check
+ *   - NAV-PVT and NAV-DOP each second, NAV-SVINFO every 5 s       CFG-MSG
+ *
+ * NAV-PVT gives the UTC time of the navigation epoch, which is the time
+ * pulse just before it. Together they set the clock to within a few
+ * microseconds; without the pulse, to within about half a second.
  */
 #include "gps.h"
 
@@ -34,23 +38,21 @@ static const char *TAG = "gps";
 #define UART CONFIG_KESTREL_GPS_UART
 #define S_US 1000000LL
 #define SILENT_US (5 * S_US)  /* no valid data this long: receiver lost */
-#define ECHO_LINES 12         /* NMEA lines echoed to the console when found */
 #define STATUS_US (60 * S_US) /* status line interval while there is no fix */
+#define ECHO_MAX 4            /* NMEA lines echoed when found at its default */
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
-static struct gps_info s_info;   /* under s_lock */
-static int64_t s_last_valid;     /* last checksummed sentence or UBX message */
+static struct gps_info s_info;    /* under s_lock */
+static int64_t s_last_valid;      /* last checksummed UBX message or NMEA sentence */
 static volatile int64_t s_pps_us; /* time of the last pulse */
 static volatile uint32_t s_pps_count;
+static uint8_t s_best;            /* strongest signal in the last NAV-SVINFO, dB-Hz */
 
-/* Satellites in view, gathered over one GSV sequence. */
-static uint8_t s_gsv_view, s_gsv_heard, s_gsv_best;
-static uint8_t s_view, s_heard, s_best;
-
-/* UBX acknowledgements and version reply. */
+/* Replies to commands. */
 static volatile int s_acks, s_naks;
 static volatile bool s_got_ver;
-
+static volatile int s_dyn_model = -1; /* from a CFG-NAV5 reply */
+static bool s_nmea_seen;              /* NMEA heard: the receiver is at its defaults */
 static int s_echo;
 
 /* ---------- time pulse ---------- */
@@ -78,7 +80,22 @@ static void pps_init(void)
 #endif
 }
 
-/* ---------- UBX ---------- */
+/* ---------- little-endian fields ---------- */
+
+static uint16_t u2(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static uint32_t u4(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static int32_t i4(const uint8_t *p) { return (int32_t)u4(p); }
+static void put_u2(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void put_u4(uint8_t *p, uint32_t v)
+{
+    for (int i = 0; i < 4; i++)
+        p[i] = (uint8_t)(v >> (8 * i));
+}
+
+/* ---------- UBX out ---------- */
 
 static void ubx_send(uint8_t cls, uint8_t id, const uint8_t *payload, uint16_t len)
 {
@@ -97,41 +114,10 @@ static void ubx_send(uint8_t cls, uint8_t id, const uint8_t *payload, uint16_t l
     if (len)
         uart_write_bytes(UART, payload, len);
     uart_write_bytes(UART, ck, sizeof ck);
+    uart_wait_tx_done(UART, pdMS_TO_TICKS(200));
 }
 
-static void ubx_message(uint8_t cls, uint8_t id, const uint8_t *p, uint16_t len)
-{
-    if (cls == 0x05) { /* ACK-ACK, ACK-NAK */
-        if (id == 0x01)
-            s_acks++;
-        else
-            s_naks++;
-    } else if (cls == 0x0A && id == 0x04 && len >= 40) { /* MON-VER */
-        char sw[31], hw[11], ext[31 * 4] = "";
-        snprintf(sw, sizeof sw, "%.30s", (const char *)p);
-        snprintf(hw, sizeof hw, "%.10s", (const char *)p + 30);
-        for (uint16_t o = 40; o + 30 <= len && strlen(ext) < sizeof ext - 34; o += 30) {
-            strcat(ext, strlen(ext) ? ", " : "");
-            strncat(ext, (const char *)p + o, 30);
-        }
-        ESP_LOGW(TAG, "receiver: software %s, hardware %s%s%s", sw, hw, ext[0] ? ", " : "", ext);
-        s_got_ver = true;
-    }
-}
-
-/* ---------- NMEA ---------- */
-
-static int split(char *s, char **f, int max)
-{
-    int n = 0;
-    f[n++] = s;
-    for (; *s && n < max; s++)
-        if (*s == ',') {
-            *s = '\0';
-            f[n++] = s + 1;
-        }
-    return n;
-}
+/* ---------- UBX in ---------- */
 
 static int64_t days_from_civil(int y, int m, int d)
 {
@@ -143,57 +129,42 @@ static int64_t days_from_civil(int y, int m, int d)
     return era * 146097 + doe - 719468;
 }
 
-/* ddmm.mmmm (or dddmm.mmmm) and N/S/E/W to degrees x 1e7. */
-static bool coord(const char *v, const char *hemi, int32_t *out)
-{
-    if (!v[0] || !hemi[0])
-        return false;
-    double x = strtod(v, NULL);
-    double deg = (int)(x / 100);
-    double d = deg + (x - deg * 100) / 60.0;
-    if (hemi[0] == 'S' || hemi[0] == 'W')
-        d = -d;
-    *out = (int32_t)(d * 1e7 + (d >= 0 ? 0.5 : -0.5));
-    return true;
-}
+static int64_t s_msg_us; /* when the current message's first byte arrived */
 
-static int64_t s_line_us; /* when the current line's '$' arrived */
-
-static void on_rmc(char **f, int n)
+/* NAV-PVT: time, fix, position, altitude, velocity. 84 bytes on u-blox 7. */
+static void nav_pvt(const uint8_t *p, uint16_t len)
 {
-    /* RMC,time,status,lat,N,lon,E,speed kn,course,date,... */
-    if (n < 10)
+    if (len < 84)
         return;
-    bool valid = f[2][0] == 'A';
-    if (valid && strlen(f[1]) >= 6 && strlen(f[9]) == 6) {
-        int hh = (f[1][0] - '0') * 10 + f[1][1] - '0';
-        int mi = (f[1][2] - '0') * 10 + f[1][3] - '0';
-        int ss = (f[1][4] - '0') * 10 + f[1][5] - '0';
-        double frac = f[1][6] == '.' ? strtod(f[1] + 6, NULL) : 0;
-        int dd = (f[9][0] - '0') * 10 + f[9][1] - '0';
-        int mo = (f[9][2] - '0') * 10 + f[9][3] - '0';
-        int yy = 2000 + (f[9][4] - '0') * 10 + f[9][5] - '0';
-        int64_t unix_us = (days_from_civil(yy, mo, dd) * 86400 + hh * 3600 + mi * 60 + ss) * S_US +
-                          (int64_t)(frac * S_US);
-        int64_t pps = s_pps_us, since = s_line_us - pps;
-        if (pps && since > 0 && since < 950000)
-            clock_set_gps(unix_us, pps, true); /* this second began at the pulse */
+    uint8_t valid = p[11], fix_type = p[20], flags = p[21];
+    bool fix_ok = (flags & 0x01) && fix_type >= 2 && fix_type <= 4;
+    bool time_ok = (valid & 0x07) == 0x07; /* date, time, fully resolved */
+
+    if (time_ok && fix_ok) {
+        int64_t unix_us = (days_from_civil(u2(p + 4), p[6], p[7]) * 86400 + p[8] * 3600 +
+                           p[9] * 60 + p[10]) * S_US + i4(p + 16) / 1000;
+        int64_t pps = s_pps_us, since = s_msg_us - pps;
+        if (pps && since > 0 && since < 950000) /* the pulse marks the whole second */
+            clock_set_gps((unix_us + S_US / 2) / S_US * S_US, pps, true);
         else
-            clock_set_gps(unix_us, s_line_us, false);
+            clock_set_gps(unix_us, s_msg_us, false);
     }
+
+    int32_t gspeed = i4(p + 60);   /* mm/s */
     portENTER_CRITICAL(&s_lock);
-    if (valid) {
-        int32_t lat, lon;
-        if (coord(f[3], f[4], &lat) && coord(f[5], f[6], &lon)) {
-            s_info.lat_e7 = lat;
-            s_info.lon_e7 = lon;
-            s_info.have_pos = true;
-            s_info.fix_mono = s_line_us;
-        }
-        s_info.speed_dkn = f[7][0] ? (int32_t)(strtod(f[7], NULL) * 10 + 0.5) : 0;
-        s_info.course_dd = f[8][0] ? (int32_t)(strtod(f[8], NULL) * 10 + 0.5) : -1;
-        if (s_info.state < GPS_FIX_2D)
-            s_info.state = GPS_FIX_2D; /* GSA says whether 3D */
+    s_info.sats_used = p[23];
+    if (fix_ok) {
+        s_info.state = fix_type == 2 ? GPS_FIX_2D : GPS_FIX_3D;
+        s_info.lon_e7 = i4(p + 24);
+        s_info.lat_e7 = i4(p + 28);
+        s_info.have_pos = true;
+        s_info.fix_mono = s_msg_us;
+        s_info.have_alt = s_info.state == GPS_FIX_3D;
+        if (s_info.have_alt)
+            s_info.alt_ft = (int32_t)(i4(p + 36) / 304.8 + (i4(p + 36) >= 0 ? 0.5 : -0.5));
+        s_info.speed_dkn = (int32_t)(gspeed * 0.0194384 + 0.5); /* mm/s to 0.1 kn */
+        /* Course only when moving (about 1 knot or more): it is noise otherwise. */
+        s_info.course_dd = gspeed >= 500 ? (int32_t)((i4(p + 64) + 5000) / 10000) % 3600 : -1;
     } else {
         s_info.state = GPS_NO_FIX;
         s_info.have_alt = false;
@@ -201,75 +172,78 @@ static void on_rmc(char **f, int n)
     portEXIT_CRITICAL(&s_lock);
 }
 
-static void on_gga(char **f, int n)
+/* NAV-DOP: hDOP at offset 12, in 0.01. */
+static void nav_dop(const uint8_t *p, uint16_t len)
 {
-    /* GGA,time,lat,N,lon,E,quality,used,hdop,alt,M,sep,M,... */
-    if (n < 10)
+    if (len < 18)
         return;
-    int q = atoi(f[6]);
+    uint16_t h = u2(p + 12);
     portENTER_CRITICAL(&s_lock);
-    s_info.sats_used = (uint8_t)atoi(f[7]);
-    double hdop = f[8][0] ? strtod(f[8], NULL) : 0;
-    s_info.hdop_x10 = hdop > 0 && hdop < 99 ? (uint16_t)(hdop * 10 + 0.5) : 0; /* 99.99: none */
-    if (q > 0 && f[9][0] && s_info.state == GPS_FIX_3D) {
-        s_info.alt_ft = (int32_t)(strtod(f[9], NULL) / 0.3048 + 0.5);
-        s_info.have_alt = true;
-    }
+    s_info.hdop_x10 = h > 0 && h < 9900 ? (uint16_t)((h + 5) / 10) : 0; /* 99.99: none */
     portEXIT_CRITICAL(&s_lock);
 }
 
-static void on_gsa(char **f, int n)
+/* NAV-SVINFO: 8 bytes, then 12 per channel (svid, flags, quality, cno, ...). */
+static void nav_svinfo(const uint8_t *p, uint16_t len)
 {
-    /* GSA,mode,fix type (1 none, 2 2D, 3 3D),... */
-    if (n < 3)
+    if (len < 8)
         return;
-    int t = atoi(f[2]);
-    portENTER_CRITICAL(&s_lock);
-    if (t == 3)
-        s_info.state = GPS_FIX_3D;
-    else if (t == 2)
-        s_info.state = GPS_FIX_2D;
-    else
-        s_info.state = GPS_NO_FIX;
-    if (t != 3)
-        s_info.have_alt = false;
-    portEXIT_CRITICAL(&s_lock);
-}
-
-static void on_gsv(char **f, int n)
-{
-    /* GSV,messages,number,in view,{prn,elevation,azimuth,snr}... */
-    if (n < 4)
-        return;
-    int total = atoi(f[1]), num = atoi(f[2]);
-    if (num == 1)
-        s_gsv_view = s_gsv_heard = s_gsv_best = 0;
-    s_gsv_view = (uint8_t)atoi(f[3]);
-    for (int i = 4; i + 3 < n; i += 4) {
-        int snr = atoi(f[i + 3]);
-        if (f[i + 3][0] && snr > 0) {
-            s_gsv_heard++;
-            if (snr > s_gsv_best)
-                s_gsv_best = (uint8_t)snr;
+    int n = p[4], view = 0, heard = 0, best = 0;
+    for (int i = 0; i < n && 8 + 12 * (i + 1) <= len; i++) {
+        const uint8_t *c = p + 8 + 12 * i;
+        if (!c[1])
+            continue; /* no satellite on this channel */
+        view++;
+        if (c[4] > 0) {
+            heard++;
+            if (c[4] > best)
+                best = c[4];
         }
     }
-    if (num == total) {
-        s_view = s_gsv_view;
-        s_heard = s_gsv_heard;
-        s_best = s_gsv_best;
-        portENTER_CRITICAL(&s_lock);
-        s_info.sats_view = s_view;
-        s_info.sats_heard = s_heard;
-        portEXIT_CRITICAL(&s_lock);
+    s_best = (uint8_t)best;
+    portENTER_CRITICAL(&s_lock);
+    s_info.sats_view = (uint8_t)view;
+    s_info.sats_heard = (uint8_t)heard;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+static void ubx_message(uint8_t cls, uint8_t id, const uint8_t *p, uint16_t len)
+{
+    if (cls == 0x01 && id == 0x07) {
+        nav_pvt(p, len);
+    } else if (cls == 0x01 && id == 0x04) {
+        nav_dop(p, len);
+    } else if (cls == 0x01 && id == 0x30) {
+        nav_svinfo(p, len);
+    } else if (cls == 0x05) { /* ACK-ACK, ACK-NAK */
+        if (id == 0x01)
+            s_acks++;
+        else
+            s_naks++;
+    } else if (cls == 0x06 && id == 0x24 && len >= 36) { /* CFG-NAV5 reply */
+        s_dyn_model = p[2];
+    } else if (cls == 0x0A && id == 0x04 && len >= 40) { /* MON-VER */
+        char sw[31], hw[11], ext[31 * 4] = "";
+        snprintf(sw, sizeof sw, "%.30s", (const char *)p);
+        snprintf(hw, sizeof hw, "%.10s", (const char *)p + 30);
+        for (uint16_t o = 40; o + 30 <= len && strlen(ext) < sizeof ext - 34; o += 30) {
+            strcat(ext, strlen(ext) ? ", " : "");
+            strncat(ext, (const char *)p + o, 30);
+        }
+        if (!s_got_ver)
+            ESP_LOGW(TAG, "receiver: software %s, hardware %s%s%s", sw, hw, ext[0] ? ", " : "",
+                     ext);
+        s_got_ver = true;
     }
 }
+
+/* ---------- NMEA: only to recognise the receiver at its defaults ---------- */
 
 static int hex(char c)
 {
     return c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
 }
 
-/* One line, from '$' up to (not including) CR LF. */
 static void nmea_line(char *s)
 {
     char *star = strrchr(s, '*');
@@ -281,37 +255,22 @@ static void nmea_line(char *s)
     if (sum != (hex(star[1]) << 4 | hex(star[2])))
         return;
     s_last_valid = esp_timer_get_time();
+    s_nmea_seen = true;
     if (s_echo > 0) {
         s_echo--;
         ESP_LOGW(TAG, "< %s", s);
     }
-    *star = '\0';
-    if (strlen(s) < 6)
-        return;
-    const char *type = s + 3; /* after "$GP", "$GN", ... */
-    char *f[24];
-    int n = split(s, f, 24);
-    if (strncmp(type, "RMC", 3) == 0)
-        on_rmc(f, n);
-    else if (strncmp(type, "GGA", 3) == 0)
-        on_gga(f, n);
-    else if (strncmp(type, "GSA", 3) == 0)
-        on_gsa(f, n);
-    else if (strncmp(type, "GSV", 3) == 0)
-        on_gsv(f, n);
-    else if (strncmp(type, "TXT", 3) == 0 && n >= 5)
-        ESP_LOGW(TAG, "receiver says: %s", f[4]);
 }
 
-/* ---------- byte stream: NMEA lines and UBX messages ---------- */
+/* ---------- byte stream: UBX messages and NMEA lines ---------- */
 
 static struct {
     enum { IDLE, LINE, U1, U_CLS, U_ID, U_L1, U_L2, U_PAY, U_CKA, U_CKB } st;
     char line[100];
     size_t n;
-    uint8_t cls, id, cka, ckb, a, b;
+    uint8_t cls, id, cka, a, b;
     uint16_t len, got;
-    uint8_t pay[256];
+    uint8_t pay[512]; /* NAV-SVINFO with 16 channels is 200 bytes; MON-VER under 200 */
 } p;
 
 static void feed(uint8_t c)
@@ -322,9 +281,9 @@ static void feed(uint8_t c)
             p.st = LINE;
             p.n = 0;
             p.line[p.n++] = '$';
-            s_line_us = esp_timer_get_time();
         } else if (c == 0xB5) {
             p.st = U1;
+            s_msg_us = esp_timer_get_time();
         }
         break;
     case LINE:
@@ -332,12 +291,8 @@ static void feed(uint8_t c)
             p.line[p.n] = '\0';
             nmea_line(p.line);
             p.st = IDLE;
-        } else if (c == '$') {
-            p.n = 0;
-            p.line[p.n++] = '$';
-            s_line_us = esp_timer_get_time();
         } else if (c < 0x20 || c > 0x7E || p.n + 1 >= sizeof p.line) {
-            p.st = IDLE;
+            p.st = c == 0xB5 ? U1 : IDLE;
         } else {
             p.line[p.n++] = (char)c;
         }
@@ -364,10 +319,9 @@ static void feed(uint8_t c)
         break;
     case U_CKA: p.cka = c; p.st = U_CKB; break;
     case U_CKB:
-        p.ckb = c;
-        if (p.cka == p.a && p.ckb == p.b) {
+        if (p.cka == p.a && c == p.b && p.len <= sizeof p.pay) {
             s_last_valid = esp_timer_get_time();
-            ubx_message(p.cls, p.id, p.pay, p.len < sizeof p.pay ? p.len : sizeof p.pay);
+            ubx_message(p.cls, p.id, p.pay, p.len);
         }
         p.st = IDLE;
         break;
@@ -376,10 +330,10 @@ static void feed(uint8_t c)
 
 static void pump(int ms)
 {
-    uint8_t buf[128];
+    uint8_t buf[256];
     int64_t until = esp_timer_get_time() + (int64_t)ms * 1000;
     do {
-        int n = uart_read_bytes(UART, buf, sizeof buf, pdMS_TO_TICKS(50));
+        int n = uart_read_bytes(UART, buf, sizeof buf, pdMS_TO_TICKS(20));
         for (int i = 0; i < n; i++)
             feed(buf[i]);
     } while (esp_timer_get_time() < until);
@@ -387,43 +341,100 @@ static void pump(int ms)
 
 /* ---------- finding and setting up the receiver ---------- */
 
-static bool listen_at(int baud)
+static void set_baud(int baud)
 {
     uart_set_baudrate(UART, baud);
     uart_flush_input(UART);
     p.st = IDLE;
+}
+
+static bool listen_at(int baud)
+{
+    set_baud(baud);
     int64_t start = esp_timer_get_time();
     s_last_valid = 0;
+    s_nmea_seen = false;
     pump(2500);
     return s_last_valid > start;
 }
 
-static void configure(void)
+/* Send a CFG message and wait for its acknowledgement. */
+static bool cfg(uint8_t id, const uint8_t *payload, uint16_t len)
 {
-    /* Rate per second on this port for each NMEA sentence (class 0xF0). */
-    static const uint8_t rates[][2] = {
-        {0x00, 1}, /* GGA */
-        {0x01, 0}, /* GLL: off */
-        {0x02, 1}, /* GSA */
-        {0x03, 5}, /* GSV: every 5 s */
-        {0x04, 1}, /* RMC */
-        {0x05, 0}, /* VTG: off (RMC has speed and course) */
-    };
+    int acks = s_acks, naks = s_naks;
+    ubx_send(0x06, id, payload, len);
+    int64_t until = esp_timer_get_time() + 1000000;
+    while (s_acks == acks && s_naks == naks && esp_timer_get_time() < until)
+        pump(50);
+    return s_acks != acks;
+}
+
+static bool poll_version(void)
+{
     s_got_ver = false;
-    ubx_send(0x0A, 0x04, NULL, 0); /* MON-VER poll */
-    pump(600);
-    if (!s_got_ver)
-        ESP_LOGW(TAG, "no reply to the version request (is the GPS RXD wired to GPIO%d?)",
-                 CONFIG_KESTREL_GPS_TX_GPIO);
-    s_acks = s_naks = 0;
-    for (size_t i = 0; i < sizeof rates / sizeof *rates; i++) {
-        uint8_t m[3] = {0xF0, rates[i][0], rates[i][1]};
-        ubx_send(0x06, 0x01, m, sizeof m); /* CFG-MSG */
-        pump(150);
+    for (int i = 0; i < 3 && !s_got_ver; i++) {
+        ubx_send(0x0A, 0x04, NULL, 0); /* MON-VER poll */
+        pump(500);
     }
-    pump(300);
-    ESP_LOGW(TAG, "sentence settings: %d of %d accepted%s", s_acks,
-             (int)(sizeof rates / sizeof *rates), s_naks ? " (some refused)" : "");
+    return s_got_ver;
+}
+
+static const char *model_name(int m)
+{
+    static const char *names[] = {"portable", "?", "stationary", "pedestrian", "automotive",
+                                  "sea", "airborne <1g", "airborne <2g", "airborne <4g"};
+    return m >= 0 && m < (int)(sizeof names / sizeof *names) ? names[m] : "?";
+}
+
+/* Returns false if the receiver could not be reached at the new baud rate. */
+static bool configure(int found_baud)
+{
+    const int baud = CONFIG_KESTREL_GPS_BAUD;
+
+    /* CFG-PRT: UART1, 8N1, the new baud rate, UBX in and out only. */
+    uint8_t prt[20] = {0};
+    prt[0] = 1;                    /* UART1 */
+    put_u4(prt + 4, 0x000008D0);   /* 8 data bits, no parity, 1 stop bit */
+    put_u4(prt + 8, (uint32_t)baud);
+    put_u2(prt + 12, 0x0001);      /* in: UBX */
+    put_u2(prt + 14, 0x0001);      /* out: UBX */
+    ubx_send(0x06, 0x00, prt, sizeof prt);
+    pump(150); /* the acknowledgement may come at either rate; it is not needed */
+    if (baud != found_baud)
+        set_baud(baud);
+    if (!poll_version()) {
+        ESP_LOGW(TAG, "no reply at %d baud after setting the port", baud);
+        return false;
+    }
+
+    /* CFG-NAV5: only the dynamic platform model (mask bit 0). */
+    uint8_t nav5[36] = {0};
+    put_u2(nav5 + 0, 0x0001);
+    nav5[2] = CONFIG_KESTREL_GPS_DYN_MODEL;
+    bool nav5_ok = cfg(0x24, nav5, sizeof nav5);
+    s_dyn_model = -1;
+    ubx_send(0x06, 0x24, NULL, 0); /* read it back */
+    pump(400);
+
+    /* CFG-MSG: rate per navigation solution on this port. */
+    static const uint8_t msgs[][3] = {
+        {0x01, 0x07, 1}, /* NAV-PVT */
+        {0x01, 0x04, 1}, /* NAV-DOP */
+        {0x01, 0x30, 5}, /* NAV-SVINFO */
+    };
+    int on = 0;
+    for (size_t i = 0; i < sizeof msgs / sizeof *msgs; i++)
+        on += cfg(0x01, msgs[i], 3);
+
+    if (s_dyn_model == CONFIG_KESTREL_GPS_DYN_MODEL)
+        ESP_LOGW(TAG, "set to %d baud, UBX only, %s model; %d of %d messages on", baud,
+                 model_name(s_dyn_model), on, (int)(sizeof msgs / sizeof *msgs));
+    else
+        ESP_LOGW(TAG, "set to %d baud, UBX only; dynamic model NOT confirmed (%s; reads %s); "
+                 "%d of %d messages on", baud, nav5_ok ? "accepted" : "not accepted",
+                 s_dyn_model < 0 ? "no reply" : model_name(s_dyn_model), on,
+                 (int)(sizeof msgs / sizeof *msgs));
+    return true;
 }
 
 static void status_line(void)
@@ -432,13 +443,14 @@ static void status_line(void)
     gps_get(&g);
     static const char *st[] = {"no data", "no fix", "2D fix", "3D fix"};
     ESP_LOGW(TAG, "%s; %u satellites in view, %u with a signal (best %u dB-Hz), %u used; "
-             "%lu time pulses", st[g.state], s_view, s_heard, s_best, g.sats_used,
+             "%lu time pulses", st[g.state], g.sats_view, g.sats_heard, s_best, g.sats_used,
              (unsigned long)s_pps_count);
 }
 
 static void gps_task(void *arg)
 {
-    static const int bauds[] = {CONFIG_KESTREL_GPS_BAUD, 9600, 38400, 115200, 57600, 19200, 4800};
+    /* The configured rate first, then the receiver's power-on default, then others. */
+    static const int bauds[] = {CONFIG_KESTREL_GPS_BAUD, 9600, 38400, 57600, 19200, 4800, 115200};
     int64_t last_status = 0;
     uint8_t last_state = GPS_NO_DATA;
     bool warned = false;
@@ -447,9 +459,10 @@ static void gps_task(void *arg)
         /* Find the receiver. */
         int baud = 0;
         for (size_t i = 0; i < sizeof bauds / sizeof *bauds && !baud; i++) {
-            if (i && bauds[i] == bauds[0])
-                continue;
-            if (listen_at(bauds[i]))
+            bool dup = false;
+            for (size_t j = 0; j < i; j++)
+                dup |= bauds[j] == bauds[i];
+            if (!dup && listen_at(bauds[i]))
                 baud = bauds[i];
         }
         if (!baud) {
@@ -461,9 +474,11 @@ static void gps_task(void *arg)
             continue;
         }
         warned = false;
-        ESP_LOGW(TAG, "receiving NMEA at %d baud", baud);
-        s_echo = ECHO_LINES;
-        configure();
+        ESP_LOGW(TAG, "found at %d baud (%s)", baud,
+                 s_nmea_seen ? "NMEA: power-on settings" : "UBX: already set up");
+        s_echo = s_nmea_seen ? ECHO_MAX : 0;
+        if (!configure(baud))
+            continue; /* look for it again */
         last_status = esp_timer_get_time();
 
         /* Read until it goes quiet. */
@@ -501,7 +516,7 @@ void gps_init(void)
         .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
         .source_clk = UART_SCLK_DEFAULT,
     };
-    esp_err_t err = uart_driver_install(UART, 2048, 0, 0, NULL, 0);
+    esp_err_t err = uart_driver_install(UART, 4096, 0, 0, NULL, 0);
     if (err == ESP_OK)
         err = uart_param_config(UART, &uc);
     if (err == ESP_OK)

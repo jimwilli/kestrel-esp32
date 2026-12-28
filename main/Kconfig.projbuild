@@ -81,8 +81,16 @@ menu "Kestrel DROP watcher"
         default -1
 
     config KESTREL_GPS_BAUD
-        int "GPS baud rate tried first (others are tried too)"
-        default 9600
+        int "Baud rate the GPS is set to (it is found at any usual rate first)"
+        default 115200
+
+    config KESTREL_GPS_DYN_MODEL
+        int "GPS dynamic platform model (0 portable, 2 stationary, 3 pedestrian, 4 automotive, 5 sea, 6 airborne <1g, 7 <2g, 8 <4g)"
+        range 0 8
+        default 6
+        help
+            Airborne <1g suits balloons and slow aircraft: no altitude limit
+            below 50 km and no assumption of ground contact.
 
     endif
 

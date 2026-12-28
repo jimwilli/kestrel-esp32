@@ -149,12 +149,19 @@ A u-blox receiver (tested with a NEO-7M) on UART1. On a XIAO ESP32-C3:
 | D7 (GPIO20, RX) | TXD |
 | D10 (GPIO10) | PPS |
 
-The baud rate is found by listening (9600 first). At start the receiver is
-asked for its version and set to send RMC, GGA and GSA each second and GSV
-every 5 s; the first NMEA lines are echoed to the console, and while there
-is no fix a status line each minute gives the satellites in view and their
-best signal. The ESP32's boot ROM prints on GPIO21 at reset; the receiver
-ignores it.
+The receiver keeps no settings across a power cycle, so the firmware sets it
+up whenever it finds it: at start, and whenever it has gone quiet and comes
+back. It is found by listening at each usual baud rate (115200 first, then
+9600, its power-on default), then set to:
+
+* 115200 baud, UBX protocol in and out (no NMEA): `CFG-PRT`
+* dynamic platform model Airborne <1g, read back to confirm: `CFG-NAV5`
+* NAV-PVT and NAV-DOP each second, NAV-SVINFO every 5 s: `CFG-MSG`
+
+The console shows what was found and set, and while there is no fix a
+status line each minute gives the satellites in view and their best signal.
+The baud rate and dynamic model are in menuconfig. The ESP32's boot ROM
+prints on GPIO21 at reset; the receiver ignores it.
 
 Key 11 of the CBOR message is a map:
 
