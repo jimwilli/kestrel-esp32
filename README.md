@@ -29,9 +29,49 @@ broker as CBOR, over Wi-Fi.
   altitude, speed and course at its end (below). A window in which no DROP
   had a reading or event still sends the position, in a message of the
   gateway's own, as long as the GPS has a fix.
-* Messages wait in RAM (up to 32 KB, oldest dropped first) while the broker
-  cannot be reached. With QoS 1 a message is removed only once the broker
-  acknowledges it.
+* Messages for the broker are written to the flash cache (below) and sent
+  from there, oldest first, so readings taken without a network or before a
+  restart are sent later. With QoS 1 a message counts as sent only once the
+  broker acknowledges it. Boards without a cache partition keep messages in
+  RAM instead (up to 32 KB, oldest dropped first).
+
+## ESP32-C5
+
+The C5 build (branch `C5`) is for an ESP32-C5 with 16 MB flash and PSRAM,
+such as the ESP32-C5HR8 board. It adds:
+
+* **Firmware updates over HTTPS.** The gateway reads a manifest from an
+  HTTPS site, using HTTP basic authentication, and installs a different
+  version into its second app slot. It checks every so many hours, or when
+  told over MQTT. The new firmware runs on trial: if it does not reach the
+  MQTT broker within 15 minutes, or restarts before then, the gateway goes
+  back to the previous firmware.
+* **Settings over MQTT.** Every setting can be changed by publishing JSON to
+  `<prefix>/gateway/<id>/config/set`. Settings that can change at once do
+  (report and sample intervals, console JSON, update settings). For the
+  others the gateway saves them and restarts. Settings that change the
+  connection run on trial: if the broker is not reached with them within
+  15 minutes, the earlier settings come back. Commands (restart, update,
+  info, config) go to `<prefix>/gateway/<id>/cmd`.
+* **5 GHz Wi-Fi first.** The gateway joins the network on 5 GHz when an
+  access point there is no more than 15 dB weaker than the best one on
+  2.4 GHz. That leaves the 2.4 GHz band to the DROPs' Bluetooth. It falls back
+  to 2.4 GHz when it must. While on 2.4 GHz it looks for 5 GHz every
+  30 minutes and moves when it finds a signal of -75 dBm or better. The C5
+  has one radio, so Wi-Fi and Bluetooth still take turns, but 5 GHz Wi-Fi
+  does not crowd the 2.4 GHz air. The band can be set to 2.4 or 5 GHz only.
+* **Flash cache.** A 9.9 MB partition holds every message until the broker
+  acknowledges it, which is days of readings from four DROPs. If it fills up,
+  the oldest sector (4 KB) is erased first. How far sending has got is saved
+  every 25 messages or every minute, so after a power cut a few messages may
+  be sent twice, but none are lost.
+
+The interface for the server side (manifest, topics, settings keys) is in
+[docs/command-center.md](docs/command-center.md).
+
+Partitions (`partitions_c5.csv`): NVS 64 KB, two 3 MB app slots, and the
+cache. The GPS is wired to GPIO23 (from GPS TXD), GPIO24 (to GPS RXD) and
+GPIO4 (PPS). The setup button is the BOOT button (GPIO28).
 
 ## Setup
 
@@ -65,6 +105,11 @@ The page sets:
   with a Cloudflare token become these two headers.
 * NTP server, report interval, sample interval, and whether to print JSON
   on the console
+* On boards with 5 GHz Wi-Fi (C5): the band (5 GHz when available, 2.4 GHz
+  only, or 5 GHz only)
+* Firmware updates: manifest URL, username, password, hours between checks
+  (0: only when told over MQTT), and the update site's CA certificate
+* Whether to accept settings and commands over MQTT
 
 **Test** tries the settings (joins the network and connects to the broker)
 and shows the result. **Save and restart** stores them in NVS and restarts.
@@ -79,6 +124,16 @@ board can read them.
   message: the same CBOR map with only keys 0, 1 (or 8), 2, 4 and 11.
 * `<prefix>/gateway/<gateway id>/status`: `online` when connected; the broker
   publishes `offline` (last will) if the gateway disappears. Retained.
+* `<prefix>/gateway/<gateway id>/info`: firmware, Wi-Fi, cache and settings
+  (passwords left out), as JSON. Retained; published on each connection.
+* `<prefix>/gateway/<gateway id>/config/set` and `.../cmd` (to the
+  gateway) and `.../reply` (from it): settings and commands; see
+  [docs/command-center.md](docs/command-center.md).
+
+Anyone who can publish to the gateway's `config/set` or `cmd` topic can
+change its settings, restart it or update it, so the broker should allow
+that only to the command center. Settings and commands can be turned off on
+the setup page.
 
 The gateway id is the twelve hex digits of the ESP32's Wi-Fi MAC address.
 
@@ -190,11 +245,16 @@ the same as a `gps` object in ordinary units.
 ## Build and flash
 
 ESP-IDF v6.1. Any ESP32 with Bluetooth LE and Wi-Fi (ESP32, -S3, -C3, -C5,
--C6), 4 MB flash.
+-C6), 4 MB flash; the C5 build expects 16 MB flash and PSRAM.
 
-    idf.py set-target esp32c3
+    idf.py set-target esp32c5
     idf.py build
     idf.py -p /dev/ttyACM0 flash monitor
+
+The firmware version is `git describe --always --tags --dirty` of the
+checkout it was built from: tag releases (`git tag v1.2.0`) and build from a
+clean checkout. The image to serve for updates is `build/kestrel-esp32.bin`;
+its SHA-256 goes in the manifest (`sha256sum build/kestrel-esp32.bin`).
 
 `idf.py menuconfig` → *Kestrel DROP watcher*: console units, default report
 interval, retry interval and window, the setup button's GPIO (9 on C3),
@@ -204,7 +264,11 @@ and the GPS (on or off, UART, pins, first baud rate).
 
     main/watch.c        scanning, connections, reconnect schedule
     main/report.c       report windows: CBOR for MQTT, JSON for the console
-    main/net.c          Wi-Fi, NTP, MQTT and its send queue
+    main/net.c          Wi-Fi (5 GHz preference), NTP, MQTT and its send queue
+    main/cache.c        flash cache of messages for the broker
+    main/ring.c         the cache's log format (plain C; test/ring_test.c)
+    main/remote.c       settings and commands over MQTT; trials
+    main/ota.c          firmware updates over HTTPS
     main/setup.c        setup access point, settings page, setup button
     main/gps.c          GPS receiver: NMEA, UBX set-up, time pulse
     main/config.c       settings in NVS

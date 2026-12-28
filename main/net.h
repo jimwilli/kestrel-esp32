@@ -25,4 +25,14 @@ char *net_scan_json(void);
  * broker. Blocks up to about 40 s. Writes a short result into msg. */
 bool net_test(const struct config *c, char *msg, size_t n);
 
+/* Publishes now, QoS 1, without the cache. Returns false if the broker is not connected. */
+bool net_send(const char *topic, const char *data, size_t len, bool retain);
+
+/* Connected to the broker / to Wi-Fi with an address. */
+bool net_online(void);
+bool net_has_ip(void);
+
+/* <prefix>/gateway/<id>/<leaf> */
+void net_gateway_topic(char *out, size_t n, const char *leaf);
+
 #endif

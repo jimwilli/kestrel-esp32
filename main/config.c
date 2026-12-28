@@ -1,22 +1,30 @@
 #include "config.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "nvs.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "config";
 #define NS "kestrel"
-#define CFG_VERSION 3
+#define CFG_VERSION 4
 
 #include <assert.h>
 #include <stddef.h>
 
 struct config g_cfg;
+static SemaphoreHandle_t s_cfg_lock;
+
+void config_lock(void) { xSemaphoreTake(s_cfg_lock, portMAX_DELAY); }
+void config_unlock(void) { xSemaphoreGive(s_cfg_lock); }
 
 /* What is stored: the struct without the certificate pointer. */
 struct stored {
@@ -83,6 +91,11 @@ static_assert(offsetof(struct config_v2, hdr_secret) == offsetof(struct config, 
                   offsetof(struct config, sample_s) == offsetof(struct config, hdr_secret) + 2,
               "settings before the sample interval must keep their layout");
 
+/* Version 3 is version 4 up to ota_url: the new settings were appended. */
+#define CFG_V3_SIZE offsetof(struct config, ota_url)
+static_assert(offsetof(struct config, ota_url) == offsetof(struct config, ca_pem) + sizeof(char *),
+              "version 3 settings must be a prefix of version 4");
+
 bool config_header_next(const char **p, const char **name, size_t *name_len, const char **value,
                         size_t *value_len)
 {
@@ -130,9 +143,32 @@ uint16_t scheme_default_port(uint8_t s)
     }
 }
 
-void config_defaults(struct config *c)
+/* Settings added in version 4, for older saved settings too. */
+static void config_v4_defaults(struct config *c)
+{
+    c->ota_url[0] = c->ota_user[0] = c->ota_pass[0] = '\0';
+    c->ota_check_h = 24;
+    c->wifi_band = BAND_PREFER_5G;
+    c->remote_config = true;
+    c->ota_ca_pem = NULL;
+}
+
+const char *band_name(uint8_t b)
+{
+    static const char *names[BAND_COUNT] = {"prefer-5", "2.4", "5"};
+    return b < BAND_COUNT ? names[b] : names[0];
+}
+
+void config_free(struct config *c)
 {
     free(c->ca_pem);
+    free(c->ota_ca_pem);
+    c->ca_pem = c->ota_ca_pem = NULL;
+}
+
+void config_defaults(struct config *c)
+{
+    config_free(c);
     memset(c, 0, sizeof *c);
     c->scheme = SCHEME_WS;
     c->port = 80;
@@ -145,6 +181,29 @@ void config_defaults(struct config *c)
     c->report_s = CONFIG_KESTREL_REPORT_INTERVAL_S;
     c->sample_s = CONFIG_KESTREL_SAMPLE_INTERVAL_S;
     c->console_json = true;
+    config_v4_defaults(c);
+}
+
+static char *load_pem(nvs_handle_t h, const char *key)
+{
+    size_t n = 0;
+    char *p = NULL;
+    if (nvs_get_blob(h, key, NULL, &n) == ESP_OK && n > 1 && n <= CFG_CA_MAX + 1 &&
+        (p = malloc(n)) && nvs_get_blob(h, key, p, &n) != ESP_OK) {
+        free(p);
+        p = NULL;
+    }
+    if (p)
+        p[n - 1] = '\0';
+    return p;
+}
+
+static esp_err_t save_pem(nvs_handle_t h, const char *key, const char *pem)
+{
+    if (pem && pem[0])
+        return nvs_set_blob(h, key, pem, strlen(pem) + 1);
+    esp_err_t err = nvs_erase_key(h, key);
+    return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
 }
 
 void config_load(void)
@@ -158,14 +217,21 @@ void config_load(void)
         struct stored_v1 v1;
     } *s = NULL;
 
+    if (!s_cfg_lock)
+        s_cfg_lock = xSemaphoreCreateMutex();
     config_defaults(&g_cfg);
     if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK)
         return; /* nothing saved yet */
     if (nvs_get_blob(h, "cfg", NULL, &n) == ESP_OK && n <= sizeof *s && (s = calloc(1, sizeof *s)) &&
         nvs_get_blob(h, "cfg", s, &n) == ESP_OK) {
         if (n == sizeof s->v3 && s->v3.version == CFG_VERSION) {
-            s->v3.c.ca_pem = NULL;
+            s->v3.c.ca_pem = s->v3.c.ota_ca_pem = NULL;
             g_cfg = s->v3.c;
+        } else if (n == sizeof(uint32_t) + CFG_V3_SIZE && s->v3.version == 3) {
+            memcpy(&g_cfg, &s->v3.c, CFG_V3_SIZE); /* the rest keeps its defaults */
+            g_cfg.ca_pem = NULL;
+            ESP_LOGW(TAG, "settings converted from version 3");
+            converted = true;
         } else if (n == sizeof s->v2 && s->v2.version == 2) {
             memcpy(&g_cfg, &s->v2.c, offsetof(struct config, sample_s));
             ESP_LOGW(TAG, "settings converted from version 2");
@@ -185,14 +251,9 @@ void config_load(void)
         } else {
             ESP_LOGW(TAG, "saved settings are from another version; using defaults");
         }
-        size_t ca = 0;
-        if (g_cfg.configured && nvs_get_blob(h, "ca", NULL, &ca) == ESP_OK && ca > 1 &&
-            ca <= CFG_CA_MAX + 1) {
-            g_cfg.ca_pem = malloc(ca);
-            if (g_cfg.ca_pem && nvs_get_blob(h, "ca", g_cfg.ca_pem, &ca) != ESP_OK) {
-                free(g_cfg.ca_pem);
-                g_cfg.ca_pem = NULL;
-            }
+        if (g_cfg.configured) {
+            g_cfg.ca_pem = load_pem(h, "ca");
+            g_cfg.ota_ca_pem = load_pem(h, "ota_ca");
         }
     } else {
         ESP_LOGW(TAG, "saved settings are missing; using defaults");
@@ -213,7 +274,7 @@ esp_err_t config_save(const struct config *c)
         return ESP_ERR_NO_MEM;
     s->version = CFG_VERSION;
     s->c = *c;
-    s->c.ca_pem = NULL;
+    s->c.ca_pem = s->c.ota_ca_pem = NULL;
     s->c.configured = true;
     if ((err = nvs_open(NS, NVS_READWRITE, &h)) != ESP_OK) {
         free(s);
@@ -221,14 +282,183 @@ esp_err_t config_save(const struct config *c)
     }
     err = nvs_set_blob(h, "cfg", s, sizeof *s);
     free(s);
-    if (err == ESP_OK) {
-        if (c->ca_pem && c->ca_pem[0])
-            err = nvs_set_blob(h, "ca", c->ca_pem, strlen(c->ca_pem) + 1);
-        else if (nvs_erase_key(h, "ca") == ESP_ERR_NVS_NOT_FOUND)
-            err = ESP_OK;
-    }
+    if (err == ESP_OK)
+        err = save_pem(h, "ca", c->ca_pem);
+    if (err == ESP_OK)
+        err = save_pem(h, "ota_ca", c->ota_ca_pem);
     if (err == ESP_OK)
         err = nvs_commit(h);
     nvs_close(h);
     return err;
+}
+
+/* ---------- checking settings ---------- */
+
+const char *config_header_check(const char *name, const char *value)
+{
+    static const char *reserved[] = {"Host", "Connection", "Upgrade", "User-Agent",
+                                     "Sec-WebSocket-Key", "Sec-WebSocket-Version",
+                                     "Sec-WebSocket-Protocol", "Content-Length",
+                                     "Transfer-Encoding"};
+    static char err[192];
+
+    if (!name[0])
+        return "A header has no name.";
+    for (const char *s = name; *s; s++)
+        if (!isalnum((unsigned char)*s) && !strchr("!#$%&'*+-.^_`|~", *s)) {
+            snprintf(err, sizeof err, "Header name \"%.40s\" may only contain letters, digits "
+                     "and !#$%%&'*+-.^_`|~ (no spaces).", name);
+            return err;
+        }
+    for (size_t r = 0; r < sizeof reserved / sizeof *reserved; r++)
+        if (strcasecmp(name, reserved[r]) == 0) {
+            snprintf(err, sizeof err, "The gateway sets the %s header itself.", reserved[r]);
+            return err;
+        }
+    if (!value[0]) {
+        snprintf(err, sizeof err, "The header %.40s needs a value.", name);
+        return err;
+    }
+    for (const char *q = value; *q; q++)
+        if ((*q < ' ' && *q != '\t') || *q > '~') {
+            snprintf(err, sizeof err, "The value of %.40s contains line breaks or characters "
+                     "other than plain ASCII.", name);
+            return err;
+        }
+    return NULL;
+}
+
+static bool pem_ok(const char *pem)
+{
+    return !pem || !pem[0] || strstr(pem, "-----BEGIN CERTIFICATE-----");
+}
+
+const char *config_validate(struct config *c)
+{
+    if (!c->wifi_ssid[0])
+        return "Choose a Wi-Fi network.";
+    if (strnlen(c->wifi_pass, sizeof c->wifi_pass) == sizeof c->wifi_pass ||
+        (c->wifi_pass[0] && strlen(c->wifi_pass) < 8))
+        return "A Wi-Fi password has 8 to 64 characters.";
+    if (c->scheme >= SCHEME_COUNT)
+        return "Unknown MQTT protocol.";
+    if (c->host[0] && !c->port)
+        return "The port must be 1 to 65535.";
+    if (!c->port)
+        c->port = scheme_default_port(c->scheme);
+    if (scheme_is_ws(c->scheme) && c->path[0] != '/') {
+        memmove(c->path + 1, c->path, strnlen(c->path, sizeof c->path - 2) + 1);
+        c->path[0] = '/';
+    }
+    if (!c->topic[0] || strpbrk(c->topic, "#+"))
+        return "The topic prefix must not be empty or contain # or +.";
+    size_t tl = strlen(c->topic);
+    if (c->topic[tl - 1] == '/')
+        c->topic[tl - 1] = '\0';
+    if (c->qos > 1)
+        return "QoS must be 0 or 1.";
+    if (c->keepalive < 10 || c->keepalive > 3600)
+        return "Keep-alive must be 10 to 3600 seconds.";
+    if (c->report_s < 10 || c->report_s > 3600)
+        return "The report interval must be 10 to 3600 seconds.";
+    if (c->sample_s > c->report_s)
+        return "The sample interval must be 0 (keep every reading) up to the report interval.";
+    if (!pem_ok(c->ca_pem) || !pem_ok(c->ota_ca_pem))
+        return "A CA certificate must be in PEM form (-----BEGIN CERTIFICATE-----).";
+    if ((c->ca_pem && strlen(c->ca_pem) > CFG_CA_MAX) ||
+        (c->ota_ca_pem && strlen(c->ota_ca_pem) > CFG_CA_MAX))
+        return "A CA certificate is longer than 8 KB.";
+    if (c->ota_url[0] && strncasecmp(c->ota_url, "https://", 8) != 0)
+        return "The update manifest URL must start with https://.";
+    if (c->ota_check_h > 24 * 30)
+        return "Update checks must be at most 720 hours apart (0: only when told).";
+    if (c->wifi_band >= BAND_COUNT)
+        return "Unknown Wi-Fi band.";
+
+    const char *p = c->headers, *n, *v;
+    size_t nl, vl;
+    int count = 0;
+    while (config_header_next(&p, &n, &nl, &v, &vl)) {
+        char name[CFG_STR], value[CFG_HDR_BYTES];
+        if (nl >= sizeof name)
+            return "A header name is too long.";
+        snprintf(name, sizeof name, "%.*s", (int)nl, n);
+        snprintf(value, sizeof value, "%.*s", (int)vl, v);
+        const char *err = config_header_check(name, value);
+        if (err)
+            return err;
+        if (++count > CFG_HDR_MAX)
+            return "At most 10 headers.";
+    }
+    return NULL;
+}
+
+/* ---------- settings on trial ---------- */
+
+static esp_err_t copy_blob(nvs_handle_t h, const char *from, const char *to)
+{
+    size_t n = 0;
+    esp_err_t err = nvs_get_blob(h, from, NULL, &n);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = nvs_erase_key(h, to);
+        return err == ESP_ERR_NVS_NOT_FOUND ? ESP_OK : err;
+    }
+    if (err != ESP_OK)
+        return err;
+    void *b = malloc(n ? n : 1);
+    if (!b)
+        return ESP_ERR_NO_MEM;
+    err = nvs_get_blob(h, from, b, &n);
+    if (err == ESP_OK)
+        err = nvs_set_blob(h, to, b, n);
+    free(b);
+    return err;
+}
+
+static const char *const TRIAL_KEYS[][2] = {{"cfg", "cfg_prev"}, {"ca", "ca_prev"},
+                                            {"ota_ca", "ota_ca_prev"}};
+
+esp_err_t config_trial_begin(void)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
+    if (err != ESP_OK)
+        return err;
+    uint8_t on = 0;
+    /* Already on trial: the settings to go back to are the ones kept then. */
+    if (nvs_get_u8(h, "cfg_trial", &on) != ESP_OK || !on)
+        for (size_t i = 0; err == ESP_OK && i < sizeof TRIAL_KEYS / sizeof *TRIAL_KEYS; i++)
+            err = copy_blob(h, TRIAL_KEYS[i][0], TRIAL_KEYS[i][1]);
+    if (err == ESP_OK)
+        err = nvs_set_u8(h, "cfg_trial", 1);
+    if (err == ESP_OK)
+        err = nvs_commit(h);
+    nvs_close(h);
+    return err;
+}
+
+bool config_trial_pending(void)
+{
+    nvs_handle_t h;
+    uint8_t on = 0;
+    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
+        nvs_get_u8(h, "cfg_trial", &on);
+        nvs_close(h);
+    }
+    return on;
+}
+
+void config_trial_end(bool keep)
+{
+    nvs_handle_t h;
+    if (nvs_open(NS, NVS_READWRITE, &h) != ESP_OK)
+        return;
+    for (size_t i = 0; i < sizeof TRIAL_KEYS / sizeof *TRIAL_KEYS; i++) {
+        if (!keep && copy_blob(h, TRIAL_KEYS[i][1], TRIAL_KEYS[i][0]) != ESP_OK)
+            ESP_LOGE(TAG, "earlier settings could not be restored (%s)", TRIAL_KEYS[i][0]);
+        nvs_erase_key(h, TRIAL_KEYS[i][1]);
+    }
+    nvs_erase_key(h, "cfg_trial");
+    nvs_commit(h);
+    nvs_close(h);
 }

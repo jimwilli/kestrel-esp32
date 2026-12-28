@@ -17,6 +17,7 @@
 
 #include "config.h"
 #include "driver/gpio.h"
+#include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_system.h"
@@ -27,6 +28,7 @@
 #include "lwip/sockets.h"
 #include "net.h"
 #include "sdkconfig.h"
+#include "soc/soc_caps.h"
 
 static const char *TAG = "setup";
 
@@ -224,17 +226,6 @@ static char *read_body(httpd_req_t *req)
     return b;
 }
 
-/* A header name: an HTTP token. */
-static bool header_name_ok(const char *s)
-{
-    if (!*s)
-        return false;
-    for (; *s; s++)
-        if (!isalnum((unsigned char)*s) && !strchr("!#$%&'*+-.^_`|~", *s))
-            return false;
-    return true;
-}
-
 /* The saved value of a secret header with this name, or NULL. */
 static const char *saved_secret(const struct config *base, const char *name, size_t *len)
 {
@@ -255,10 +246,6 @@ static const char *saved_secret(const struct config *base, const char *name, siz
  */
 static const char *form_headers(const char *body, const struct config *base, struct config *c)
 {
-    static const char *reserved[] = {"Host", "Connection", "Upgrade", "User-Agent",
-                                     "Sec-WebSocket-Key", "Sec-WebSocket-Version",
-                                     "Sec-WebSocket-Protocol", "Content-Length",
-                                     "Transfer-Encoding"};
     static char err[192];
     char key[16], name[CFG_STR], value[CFG_HDR_BYTES];
     char out[CFG_HDR_BYTES];
@@ -282,16 +269,9 @@ static const char *form_headers(const char *body, const struct config *base, str
                 return "A header has a value but no name.";
             continue; /* empty row */
         }
-        if (!header_name_ok(name)) {
-            snprintf(err, sizeof err, "Header name \"%.40s\" may only contain letters, digits "
-                     "and !#$%%&'*+-.^_`|~ (no spaces).", name);
-            return err;
-        }
-        for (size_t r = 0; r < sizeof reserved / sizeof *reserved; r++)
-            if (strcasecmp(name, reserved[r]) == 0) {
-                snprintf(err, sizeof err, "The gateway sets the %s header itself.", reserved[r]);
-                return err;
-            }
+        const char *herr = config_header_check(name, "x");
+        if (herr)
+            return herr;
         const char *n, *v, *p = out;
         size_t nl, vl;
         out[o] = '\0';
@@ -308,12 +288,8 @@ static const char *form_headers(const char *body, const struct config *base, str
             }
             snprintf(value, sizeof value, "%.*s", (int)vl, keep);
         }
-        for (const char *q = value; *q; q++)
-            if ((*q < ' ' && *q != '\t') || *q > '~') {
-                snprintf(err, sizeof err, "The value of %.40s contains line breaks or characters "
-                         "other than plain ASCII.", name);
-                return err;
-            }
+        if ((herr = config_header_check(name, value)))
+            return herr;
         if (count == CFG_HDR_MAX)
             return "At most 10 headers.";
         int w = snprintf(out + o, sizeof out - o, "%s: %s\r\n", name, value);
@@ -336,17 +312,22 @@ static const char *form_headers(const char *body, const struct config *base, str
  */
 static const char *form_to_config(const char *body, const struct config *base, struct config *c)
 {
-    static char ca[CFG_CA_MAX + 1];
-    char v[CFG_STR];
+    static char ca[CFG_CA_MAX + 1], ota_ca[CFG_CA_MAX + 1];
+    char v[CFG_URL];
 
     *c = *base;
-    c->ca_pem = NULL;
+    c->ca_pem = c->ota_ca_pem = NULL;
     field(body, "ssid", c->wifi_ssid, sizeof c->wifi_ssid);
     trim(c->wifi_ssid);
     if (field(body, "wpass", v, sizeof v) && v[0])
-        snprintf(c->wifi_pass, sizeof c->wifi_pass, "%s", v);
+        snprintf(c->wifi_pass, sizeof c->wifi_pass, "%.*s", (int)sizeof c->wifi_pass - 1, v);
     if (field(body, "wpass_clear", v, sizeof v))
         c->wifi_pass[0] = '\0';
+    field(body, "band", v, sizeof v);
+    c->wifi_band = BAND_PREFER_5G;
+    for (uint8_t b = 0; b < BAND_COUNT; b++)
+        if (strcmp(v, band_name(b)) == 0)
+            c->wifi_band = b;
     field(body, "scheme", v, sizeof v);
     c->scheme = SCHEME_WS;
     for (uint8_t s = 0; s < SCHEME_COUNT; s++)
@@ -360,7 +341,7 @@ static const char *form_to_config(const char *body, const struct config *base, s
     trim(c->path);
     field(body, "user", c->user, sizeof c->user);
     if (field(body, "mpass", v, sizeof v) && v[0])
-        snprintf(c->pass, sizeof c->pass, "%s", v);
+        snprintf(c->pass, sizeof c->pass, "%.*s", (int)sizeof c->pass - 1, v);
     if (field(body, "mpass_clear", v, sizeof v))
         c->pass[0] = '\0';
     field(body, "cid", c->client_id, sizeof c->client_id);
@@ -378,41 +359,38 @@ static const char *form_to_config(const char *body, const struct config *base, s
     field(body, "sample", v, sizeof v);
     long smp = v[0] ? strtol(v, NULL, 10) : 0;
     c->console_json = field(body, "console", v, sizeof v);
+    c->remote_config = field(body, "remote", v, sizeof v);
     const char *herr = form_headers(body, base, c);
     field(body, "ca", ca, sizeof ca);
     trim(ca);
+    field(body, "ota_url", c->ota_url, sizeof c->ota_url);
+    trim(c->ota_url);
+    field(body, "ota_user", c->ota_user, sizeof c->ota_user);
+    trim(c->ota_user);
+    if (field(body, "ota_pass", v, sizeof v) && v[0])
+        snprintf(c->ota_pass, sizeof c->ota_pass, "%.*s", (int)sizeof c->ota_pass - 1, v);
+    if (field(body, "ota_pass_clear", v, sizeof v))
+        c->ota_pass[0] = '\0';
+    field(body, "ota_h", v, sizeof v);
+    long oh = v[0] ? strtol(v, NULL, 10) : 0;
+    field(body, "ota_ca", ota_ca, sizeof ota_ca);
+    trim(ota_ca);
 
-    if (!c->wifi_ssid[0])
-        return "Choose a Wi-Fi network.";
     if (c->host[0] && (port < 1 || port > 65535))
         return "The port must be 1 to 65535.";
-    c->port = (uint16_t)(port > 0 && port <= 65535 ? port : scheme_default_port(c->scheme));
-    if (scheme_is_ws(c->scheme) && c->path[0] != '/') {
-        memmove(c->path + 1, c->path, strnlen(c->path, sizeof c->path - 2) + 1);
-        c->path[0] = '/';
-    }
-    if (!c->topic[0] || strpbrk(c->topic, "#+"))
-        return "The topic prefix must not be empty or contain # or +.";
-    size_t tl = strlen(c->topic);
-    if (c->topic[tl - 1] == '/')
-        c->topic[tl - 1] = '\0';
-    if (ka < 10 || ka > 3600)
-        return "Keep-alive must be 10 to 3600 seconds.";
-    c->keepalive = (uint16_t)ka;
-    if (rep < 10 || rep > 3600)
-        return "The report interval must be 10 to 3600 seconds.";
-    c->report_s = (uint16_t)rep;
-    if (smp < 0 || smp > rep)
+    c->port = (uint16_t)(port > 0 && port <= 65535 ? port : 0);
+    c->keepalive = (uint16_t)(ka > 0 && ka < 65536 ? ka : 0);
+    c->report_s = (uint16_t)(rep > 0 && rep < 65536 ? rep : 0);
+    if (smp < 0 || smp > 3600)
         return "The sample interval must be 0 (keep every reading) up to the report interval.";
     c->sample_s = (uint16_t)smp;
-    if (ca[0]) {
-        if (!strstr(ca, "-----BEGIN CERTIFICATE-----"))
-            return "The CA certificate must be in PEM form (-----BEGIN CERTIFICATE-----).";
-        c->ca_pem = ca; /* static: valid until the next form */
-    }
-    if (herr)
-        return herr;
-    return NULL;
+    if (oh < 0 || oh > 65535)
+        return "Update checks must be at most 720 hours apart (0: only when told).";
+    c->ota_check_h = (uint16_t)oh;
+    c->ca_pem = ca[0] ? ca : NULL; /* static: valid until the next form */
+    c->ota_ca_pem = ota_ca[0] ? ota_ca : NULL;
+    const char *err = config_validate(c);
+    return err ? err : herr;
 }
 
 /* ---------- pages ---------- */
@@ -485,6 +463,18 @@ static esp_err_t page_get(httpd_req_t *req)
     if (g_cfg.wifi_pass[0])
         tprintf(&t, "<label class=small><input type=checkbox name=wpass_clear> Open network "
                 "(remove the saved password)</label>");
+#if SOC_WIFI_SUPPORT_5G
+    {
+        static const char *bands[BAND_COUNT] = {"5 GHz when available, else 2.4 GHz",
+                                                "2.4 GHz only", "5 GHz only"};
+        tprintf(&t, "<label for=band>Band</label><select id=band name=band>");
+        for (uint8_t b = 0; b < BAND_COUNT; b++)
+            tprintf(&t, "<option value=%s%s>%s</option>", band_name(b),
+                    b == g_cfg.wifi_band ? " selected" : "", bands[b]);
+        tprintf(&t, "</select><p class=small>5 GHz leaves the 2.4 GHz band to the DROPs' "
+                "Bluetooth.</p>");
+    }
+#endif
 
     tprintf(&t, "<h2>MQTT server</h2><div class=row><div><label for=scheme>Protocol</label>"
             "<select id=scheme name=scheme onchange=sch()>");
@@ -544,6 +534,31 @@ static esp_err_t page_get(httpd_req_t *req)
     }
     tprintf(&t, "];</script>");
 
+    tprintf(&t, "<h2>Firmware updates (optional)</h2><p class=small>The gateway reads a manifest "
+            "(JSON: version, url, sha256) from an HTTPS site and installs a newer version. "
+            "This firmware is version ");
+    html(&t, esp_app_get_description()->version);
+    tprintf(&t, ".</p>");
+    input(&t, "Manifest URL", "ota_url", "url", g_cfg.ota_url,
+          "placeholder='https://… (blank: no updates)' autocapitalize=off");
+    tprintf(&t, "<div class=row><div>");
+    input(&t, "Username", "ota_user", "text", g_cfg.ota_user, "autocapitalize=off autocomplete=off");
+    tprintf(&t, "</div><div>");
+    input(&t, "Password", "ota_pass", "password", "",
+          g_cfg.ota_pass[0] ? "placeholder='(saved; leave blank to keep)'" : "");
+    tprintf(&t, "</div></div>");
+    if (g_cfg.ota_pass[0])
+        tprintf(&t, "<label class=small><input type=checkbox name=ota_pass_clear> No password "
+                "(remove the saved one)</label>");
+    snprintf(num, sizeof num, "%u", g_cfg.ota_check_h);
+    input(&t, "Check every (hours; 0: only when told over MQTT)", "ota_h", "number", num,
+          "min=0 max=720");
+    tprintf(&t, "<label for=ota_ca>CA certificate of the update site (PEM)</label>"
+            "<textarea id=ota_ca name=ota_ca placeholder='Blank: trust the usual public "
+            "certificate authorities.'>");
+    html(&t, g_cfg.ota_ca_pem);
+    tprintf(&t, "</textarea>");
+
     tprintf(&t, "<h2>Other</h2>");
     input(&t, "NTP server", "ntp", "text", g_cfg.ntp, "placeholder='blank: use the DROP clock'");
     snprintf(num, sizeof num, "%u", g_cfg.report_s);
@@ -554,6 +569,9 @@ static esp_err_t page_get(httpd_req_t *req)
             "of it in UTC); 0 keeps every reading the DROP sends.</p>");
     tprintf(&t, "<label class=small><input type=checkbox name=console%s> Also print reports as "
             "JSON on the USB console</label>", g_cfg.console_json ? " checked" : "");
+    tprintf(&t, "<label class=small><input type=checkbox name=remote%s> Accept settings and "
+            "commands over MQTT (on <i>prefix</i>/gateway/%s/config/set and …/cmd)</label>",
+            g_cfg.remote_config ? " checked" : "", gateway_id());
 
     tprintf(&t,
             "<button type=button onclick=test()>Test</button><button>Save and restart</button>"

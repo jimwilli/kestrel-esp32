@@ -20,13 +20,20 @@
 #include "freertos/task.h"
 #include "esp_transport_ws.h"
 #include "mqtt_client.h"
+#include "cache.h"
+#include "remote.h"
 #include "report.h"
+#include "soc/soc_caps.h"
 
 static const char *TAG = "net";
 
 #define OUTBOX_BYTES (32 * 1024) /* messages waiting for the broker */
 #define OUTBOX_MSGS 128
 #define PUBACK_TIMEOUT_MS 10000
+#define IN_MAX (24 * 1024) /* largest settings message accepted */
+#define ROAM_CHECK_US (30 * 60 * 1000000LL) /* look for 5 GHz while on 2.4 GHz */
+#define ROAM_5G_MIN_RSSI (-75)
+#define RSSI_5G_ADJUST 15 /* a 5 GHz access point this many dB weaker still wins */
 
 #define BIT_GOT_IP BIT0
 #define BIT_STA_FAIL BIT1
@@ -48,6 +55,13 @@ static char s_uri[CFG_STR * 2 + 16];
 static TaskHandle_t s_pub_task;
 static SemaphoreHandle_t s_puback; /* given on each PUBACK */
 static volatile int s_last_acked = -1;
+static char s_cmd_topic[CFG_STR + 40], s_set_topic[CFG_STR + 48];
+/* A message arriving in parts. */
+static char *s_in;
+static int s_in_kind;
+static esp_timer_handle_t s_roam_timer;
+static volatile bool s_roam_scan, s_roaming;
+static volatile uint8_t s_channel; /* of the access point joined; 0 when not connected */
 
 /* ---------- outbox ---------- */
 
@@ -77,6 +91,11 @@ void net_publish(const char *topic, const uint8_t *data, size_t len)
 {
     if (!g_cfg.configured || !g_cfg.host[0] || len + strlen(topic) > OUTBOX_BYTES)
         return;
+    if (cache_put(topic, data, len)) { /* kept in flash until the broker has it */
+        if (s_pub_task)
+            xTaskNotifyGive(s_pub_task);
+        return;
+    }
     struct msg m = {.topic = strdup(topic), .data = malloc(len), .len = len};
     if (!m.topic || !m.data) {
         free(m.topic);
@@ -97,12 +116,47 @@ void net_publish(const char *topic, const uint8_t *data, size_t len)
         xTaskNotifyGive(s_pub_task);
 }
 
+/* Publishes and, with QoS 1, waits for the broker's acknowledgement. */
+static bool send_acked(const char *topic, const uint8_t *data, size_t len)
+{
+    int id = esp_mqtt_client_publish(s_mqtt, topic, (const char *)data, (int)len, g_cfg.qos, 0);
+    if (id < 0)
+        return false;
+    if (g_cfg.qos == 0)
+        return true;
+    /* The acknowledgement may already have arrived. */
+    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(PUBACK_TIMEOUT_MS);
+    while (s_last_acked != id) {
+        TickType_t now = xTaskGetTickCount();
+        if ((int32_t)(until - now) <= 0 || !xSemaphoreTake(s_puback, until - now))
+            break;
+    }
+    return s_last_acked == id;
+}
+
+/* Sends the flash cache, oldest first. Returns false if sending stopped. */
+static bool send_cache(char *topic, uint8_t *data)
+{
+    size_t len;
+    while ((xEventGroupGetBits(s_ev) & BIT_MQTT_UP) && cache_peek(topic, data, &len)) {
+        if (!send_acked(topic, data, len))
+            return false;
+        cache_consume();
+    }
+    return true;
+}
+
 /* Sends queued messages while the broker is connected. With QoS 1 a message
  * leaves the queue only once the broker has acknowledged it. */
 static void publisher_task(void *arg)
 {
+    char *ctopic = cache_available() ? malloc(RING_TOPIC_MAX + 1) : NULL;
+    uint8_t *cdata = ctopic ? malloc(RING_DATA_MAX) : NULL;
+
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
+        if (cdata && !send_cache(ctopic, cdata))
+            continue;
         while (xEventGroupGetBits(s_ev) & BIT_MQTT_UP) {
             char *topic;
             uint8_t *data;
@@ -126,19 +180,7 @@ static void publisher_task(void *arg)
                 break;
             }
 
-            int id = esp_mqtt_client_publish(s_mqtt, topic, (const char *)data, (int)len,
-                                             g_cfg.qos, 0);
-            bool ok = id >= 0;
-            if (ok && g_cfg.qos > 0) {
-                /* The acknowledgement may already have arrived. */
-                TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(PUBACK_TIMEOUT_MS);
-                while (s_last_acked != id) {
-                    TickType_t now = xTaskGetTickCount();
-                    if ((int32_t)(until - now) <= 0 || !xSemaphoreTake(s_puback, until - now))
-                        break;
-                }
-                ok = s_last_acked == id;
-            }
+            bool ok = send_acked(topic, data, len);
             free(topic);
             free(data);
             if (!ok)
@@ -203,7 +245,12 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     case MQTT_EVENT_CONNECTED:
         ESP_LOGW(TAG, "MQTT connected to %s", s_uri);
         esp_mqtt_client_publish(s_mqtt, s_status_topic, "online", 0, 1, 1);
+        if (g_cfg.remote_config) {
+            esp_mqtt_client_subscribe(s_mqtt, s_set_topic, 1);
+            esp_mqtt_client_subscribe(s_mqtt, s_cmd_topic, 1);
+        }
         xEventGroupSetBits(s_ev, BIT_MQTT_UP);
+        remote_connected();
         if (s_pub_task)
             xTaskNotifyGive(s_pub_task);
         break;
@@ -215,6 +262,34 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     case MQTT_EVENT_PUBLISHED:
         s_last_acked = e->msg_id;
         xSemaphoreGive(s_puback);
+        break;
+    case MQTT_EVENT_DATA:
+        if (e->current_data_offset == 0) {
+            free(s_in);
+            s_in = NULL;
+            s_in_kind = -1;
+            if (e->topic_len == (int)strlen(s_set_topic) &&
+                memcmp(e->topic, s_set_topic, e->topic_len) == 0)
+                s_in_kind = REMOTE_CONFIG;
+            else if (e->topic_len == (int)strlen(s_cmd_topic) &&
+                     memcmp(e->topic, s_cmd_topic, e->topic_len) == 0)
+                s_in_kind = REMOTE_CMD;
+            /* A retained message is an old one, not meant for now. */
+            if (s_in_kind >= 0 && e->retain)
+                ESP_LOGW(TAG, "retained message on %.*s ignored", e->topic_len, e->topic);
+            else if (s_in_kind >= 0 && e->total_data_len > IN_MAX)
+                remote_reject(s_in_kind, "message too large");
+            else if (s_in_kind >= 0)
+                s_in = malloc((size_t)e->total_data_len + 1);
+        }
+        if (s_in && e->current_data_offset + e->data_len <= e->total_data_len) {
+            memcpy(s_in + e->current_data_offset, e->data, e->data_len);
+            if (e->current_data_offset + e->data_len == e->total_data_len) {
+                s_in[e->total_data_len] = '\0';
+                remote_message(s_in_kind, s_in, (size_t)e->total_data_len); /* takes it */
+                s_in = NULL;
+            }
+        }
         break;
     case MQTT_EVENT_ERROR:
         if (e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED)
@@ -234,6 +309,9 @@ static void mqtt_start(void)
         return;
     build_uri(&g_cfg, s_uri, sizeof s_uri);
     snprintf(s_status_topic, sizeof s_status_topic, "%s/gateway/%s/status", g_cfg.topic,
+             gateway_id());
+    snprintf(s_cmd_topic, sizeof s_cmd_topic, "%s/gateway/%s/cmd", g_cfg.topic, gateway_id());
+    snprintf(s_set_topic, sizeof s_set_topic, "%s/gateway/%s/config/set", g_cfg.topic,
              gateway_id());
     fill_mqtt_cfg(&g_cfg, s_uri, &m);
     m.session.last_will.topic = s_status_topic;
@@ -284,7 +362,82 @@ static void sta_config_apply(const struct config *c)
        not the first one heard. */
     w.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     w.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
+#if SOC_WIFI_SUPPORT_5G
+    /* Prefer 5 GHz, leaving 2.4 GHz air time to Bluetooth. */
+    if (c->wifi_band == BAND_PREFER_5G)
+        w.sta.threshold.rssi_5g_adjustment = RSSI_5G_ADJUST;
+#endif
     esp_wifi_set_config(WIFI_IF_STA, &w);
+}
+
+static void band_apply(const struct config *c)
+{
+#if SOC_WIFI_SUPPORT_5G
+    static const wifi_band_mode_t modes[BAND_COUNT] = {
+        WIFI_BAND_MODE_AUTO, WIFI_BAND_MODE_2G_ONLY, WIFI_BAND_MODE_5G_ONLY};
+    esp_err_t e = esp_wifi_set_band_mode(modes[c->wifi_band < BAND_COUNT ? c->wifi_band : 0]);
+    if (e != ESP_OK)
+        ESP_LOGW(TAG, "Wi-Fi band could not be set: %s", esp_err_to_name(e));
+#endif
+}
+
+static const char *band_of(uint8_t channel) { return channel > 14 ? "5 GHz" : "2.4 GHz"; }
+
+/*
+ * Back to 5 GHz: while joined on 2.4 GHz, look now and then for an access
+ * point of the same network on 5 GHz, and move to it if its signal is good.
+ */
+static void roam_cb(void *arg)
+{
+#if SOC_WIFI_SUPPORT_5G
+    if (s_testing || g_cfg.wifi_band != BAND_PREFER_5G || !s_channel || s_channel > 14 ||
+        s_roam_scan || s_roaming)
+        return;
+    wifi_mode_t mode;
+    if (esp_wifi_get_mode(&mode) != ESP_OK || mode != WIFI_MODE_STA)
+        return; /* the setup network follows the station's channel: leave it be */
+    wifi_scan_config_t sc = {.ssid = (uint8_t *)g_cfg.wifi_ssid};
+    if (esp_wifi_scan_start(&sc, false) == ESP_OK)
+        s_roam_scan = true;
+#endif
+}
+
+static void roam_scan_done(void)
+{
+    uint16_t n = 0;
+    s_roam_scan = false;
+    esp_wifi_scan_get_ap_num(&n);
+    if (!n || n > 32) {
+        esp_wifi_clear_ap_list();
+        return;
+    }
+    wifi_ap_record_t *recs = calloc(n, sizeof *recs);
+    if (!recs) {
+        esp_wifi_clear_ap_list();
+        return;
+    }
+    int best = -1;
+    if (esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK)
+        for (int i = 0; i < n; i++)
+            if (recs[i].primary > 14 && recs[i].rssi >= ROAM_5G_MIN_RSSI &&
+                strcmp((const char *)recs[i].ssid, g_cfg.wifi_ssid) == 0 &&
+                (best < 0 || recs[i].rssi > recs[best].rssi))
+                best = i;
+    if (best >= 0 && s_channel && s_channel <= 14 && !s_testing) {
+        wifi_ap_record_t *a = &recs[best];
+        ESP_LOGW(TAG, "moving to 5 GHz: access point %02x:%02x:%02x:%02x:%02x:%02x, channel %u, "
+                 "%d dBm", a->bssid[0], a->bssid[1], a->bssid[2], a->bssid[3], a->bssid[4],
+                 a->bssid[5], a->primary, a->rssi);
+        wifi_config_t w;
+        esp_wifi_get_config(WIFI_IF_STA, &w);
+        memcpy(w.sta.bssid, a->bssid, 6);
+        w.sta.bssid_set = true;
+        w.sta.channel = a->primary;
+        esp_wifi_set_config(WIFI_IF_STA, &w);
+        s_roaming = true;
+        esp_wifi_disconnect(); /* reconnects to it at once; see wifi_event */
+    }
+    free(recs);
 }
 
 static void retry_cb(void *arg)
@@ -298,16 +451,29 @@ static void on_time_sync(struct timeval *tv) { clock_set_from_system(); }
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        band_apply(&g_cfg);
         if (g_cfg.configured && g_cfg.wifi_ssid[0])
             esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        if (s_roam_scan)
+            roam_scan_done();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = data;
         bool was_up = xEventGroupGetBits(s_ev) & BIT_GOT_IP;
         s_last_reason = d->reason;
+        s_channel = 0;
         xEventGroupClearBits(s_ev, BIT_GOT_IP);
         xEventGroupSetBits(s_ev, BIT_STA_FAIL);
         if (s_testing)
             return;
+        if (s_roaming && d->reason == WIFI_REASON_ASSOC_LEAVE) {
+            esp_wifi_connect(); /* to the 5 GHz access point chosen */
+            return;
+        }
+        if (s_roaming) { /* it did not work: back to the usual settings */
+            s_roaming = false;
+            sta_config_apply(&g_cfg);
+        }
         if (was_up)
             ESP_LOGW(TAG, "Wi-Fi lost: %s (%d)", wifi_reason(d->reason), d->reason);
         esp_timer_stop(s_retry_timer);
@@ -320,13 +486,18 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_backoff_s = 2;
         if (s_testing)
             return;
+        if (s_roaming) { /* joined the chosen access point; later joins choose afresh */
+            s_roaming = false;
+            sta_config_apply(&g_cfg);
+        }
         wifi_ap_record_t ap;
-        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            s_channel = ap.primary;
             ESP_LOGW(TAG, "Wi-Fi connected to %s (access point %02x:%02x:%02x:%02x:%02x:%02x, "
-                     "channel %u, %d dBm), address " IPSTR, g_cfg.wifi_ssid, ap.bssid[0],
+                     "%s channel %u, %d dBm), address " IPSTR, g_cfg.wifi_ssid, ap.bssid[0],
                      ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4], ap.bssid[5],
-                     ap.primary, ap.rssi, IP2STR(&e->ip_info.ip));
-        else
+                     band_of(ap.primary), ap.primary, ap.rssi, IP2STR(&e->ip_info.ip));
+        } else
             ESP_LOGW(TAG, "Wi-Fi connected to %s, address " IPSTR, g_cfg.wifi_ssid,
                      IP2STR(&e->ip_info.ip));
         if (!s_sntp_started && g_cfg.ntp[0]) {
@@ -434,8 +605,10 @@ bool net_test(const struct config *c, char *msg, size_t n)
 
     s_testing = true;
     esp_timer_stop(s_retry_timer);
+    s_roaming = false;
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(500));
+    band_apply(c);
     sta_config_apply(c);
 
     /*
@@ -476,9 +649,9 @@ bool net_test(const struct config *c, char *msg, size_t n)
     if (joined) {
         wifi_ap_record_t ap;
         if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
-            ESP_LOGW(TAG, "test: joined access point %02x:%02x:%02x:%02x:%02x:%02x, channel %u, "
-                     "%d dBm", ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4],
-                     ap.bssid[5], ap.primary, ap.rssi);
+            ESP_LOGW(TAG, "test: joined access point %02x:%02x:%02x:%02x:%02x:%02x, %s channel "
+                     "%u, %d dBm", ap.bssid[0], ap.bssid[1], ap.bssid[2], ap.bssid[3], ap.bssid[4],
+                     ap.bssid[5], band_of(ap.primary), ap.primary, ap.rssi);
     }
     if (!joined) {
         if (reason)
@@ -534,6 +707,7 @@ restore:
     vTaskDelay(pdMS_TO_TICKS(300));
     s_testing = false;
     if (g_cfg.configured && g_cfg.wifi_ssid[0]) {
+        band_apply(&g_cfg);
         sta_config_apply(&g_cfg);
         esp_wifi_connect();
     }
@@ -556,6 +730,9 @@ void net_init(void)
     ESP_ERROR_CHECK(esp_wifi_init(&wc));
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
     esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL);
+    const esp_timer_create_args_t ra = {.callback = roam_cb, .name = "wifi_5g"};
+    esp_timer_create(&ra, &s_roam_timer);
+    esp_timer_start_periodic(s_roam_timer, ROAM_CHECK_US);
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL);
     const esp_timer_create_args_t ta = {.callback = retry_cb, .name = "wifi_retry"};
     esp_timer_create(&ta, &s_retry_timer);
@@ -565,4 +742,22 @@ void net_init(void)
         sta_config_apply(&g_cfg);
     ESP_ERROR_CHECK(esp_wifi_start());
     xTaskCreate(publisher_task, "mqtt_out", 4096, NULL, 2, &s_pub_task);
+}
+
+/* ---------- for the rest of the gateway ---------- */
+
+bool net_send(const char *topic, const char *data, size_t len, bool retain)
+{
+    if (!s_mqtt || !(xEventGroupGetBits(s_ev) & BIT_MQTT_UP))
+        return false;
+    return esp_mqtt_client_enqueue(s_mqtt, topic, data, (int)len, 1, retain, true) >= 0;
+}
+
+bool net_online(void) { return s_ev && (xEventGroupGetBits(s_ev) & BIT_MQTT_UP); }
+
+bool net_has_ip(void) { return s_ev && (xEventGroupGetBits(s_ev) & BIT_GOT_IP); }
+
+void net_gateway_topic(char *out, size_t n, const char *leaf)
+{
+    snprintf(out, n, "%s/gateway/%s/%s", g_cfg.topic, gateway_id(), leaf);
 }

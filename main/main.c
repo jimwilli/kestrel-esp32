@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include "cache.h"
 #include "config.h"
 #include "esp_log.h"
 #include "gps.h"
@@ -13,6 +14,8 @@
 #include "nimble/nimble_port_freertos.h"
 #include "net.h"
 #include "nvs_flash.h"
+#include "ota.h"
+#include "remote.h"
 #include "report.h"
 #include "setup.h"
 #include "watch.h"
@@ -47,8 +50,11 @@ void app_main(void)
     else
         printf("Keeping every DROP reading; reporting every %u s.\n", g_cfg.report_s);
 
+    cache_init();
     report_init();
+    remote_init();
     net_init();
+    ota_init();
     setup_init();
     gps_init();
 
