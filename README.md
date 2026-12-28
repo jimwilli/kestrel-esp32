@@ -60,6 +60,11 @@ such as the ESP32-C5HR8 board. It adds:
   30 minutes and moves when it finds a signal of -75 dBm or better. The C5
   has one radio, so Wi-Fi and Bluetooth still take turns, but 5 GHz Wi-Fi
   does not crowd the 2.4 GHz air. The band can be set to 2.4 or 5 GHz only.
+  While the setup network is open, Wi-Fi stays on 2.4 GHz (the setup
+  network follows the station's channel, and a phone on 2.4 GHz would be
+  cut off); the chosen band applies again when it closes. Scanning for DROPs
+  pauses during Wi-Fi scans and joins, because the two share the radio: a
+  scan of both bands took 25 s with it running and 3 s without.
 * **Flash cache.** A 9.9 MB partition holds every message until the broker
   acknowledges it, which is days of readings from four DROPs. If it fills up,
   the oldest sector (4 KB) is erased first. How far sending has got is saved

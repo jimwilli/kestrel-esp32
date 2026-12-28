@@ -217,9 +217,19 @@ static bool setup_in_progress(void)
  * GATT traffic, and scanning on top of it starved Wi-Fi of air time (it lost
  * the access point's beacons). The tick restarts the scan once setup is over.
  */
+static volatile int64_t s_pause_until; /* esp_timer time */
+
+void watch_scan_pause(uint32_t ms)
+{
+    s_pause_until = ms ? esp_timer_get_time() + (int64_t)ms * 1000 : 0;
+    if (ms && s_synced && ble_gap_disc_active())
+        ble_gap_disc_cancel(); /* the tick restarts it when the pause ends */
+}
+
 static void scan_start(void)
 {
-    if (!s_synced || s_connecting || setup_in_progress() || ble_gap_disc_active())
+    if (!s_synced || s_connecting || setup_in_progress() || ble_gap_disc_active() ||
+        esp_timer_get_time() < s_pause_until)
         return;
     struct ble_gap_disc_params p = {
         .itvl = 0x50, .window = 0x30, /* 50 ms every 80 ms: leaves air time for links */

@@ -24,6 +24,7 @@
 #include "remote.h"
 #include "report.h"
 #include "soc/soc_caps.h"
+#include "watch.h"
 
 static const char *TAG = "net";
 
@@ -62,6 +63,11 @@ static int s_in_kind;
 static esp_timer_handle_t s_roam_timer;
 static volatile bool s_roam_scan, s_roaming;
 static volatile uint8_t s_channel; /* of the access point joined; 0 when not connected */
+static volatile bool s_ap_on;      /* the setup network is open */
+static esp_timer_handle_t s_roam_soon;
+
+#define JOIN_PAUSE_MS 10000 /* DROP scanning paused while joining (scan of both bands) */
+#define SCAN_PAUSE_MS 15000
 
 /* ---------- outbox ---------- */
 
@@ -375,7 +381,14 @@ static void band_apply(const struct config *c)
 #if SOC_WIFI_SUPPORT_5G
     static const wifi_band_mode_t modes[BAND_COUNT] = {
         WIFI_BAND_MODE_AUTO, WIFI_BAND_MODE_2G_ONLY, WIFI_BAND_MODE_5G_ONLY};
-    esp_err_t e = esp_wifi_set_band_mode(modes[c->wifi_band < BAND_COUNT ? c->wifi_band : 0]);
+    /* The setup network follows the station's channel: on 5 GHz a phone joined on
+       2.4 GHz would be cut off, so the station stays on 2.4 GHz while it is open. */
+    wifi_band_mode_t m = s_ap_on ? WIFI_BAND_MODE_2G_ONLY
+                                 : modes[c->wifi_band < BAND_COUNT ? c->wifi_band : 0];
+    wifi_band_mode_t cur;
+    if (esp_wifi_get_band_mode(&cur) == ESP_OK && cur == m)
+        return;
+    esp_err_t e = esp_wifi_set_band_mode(m);
     if (e != ESP_OK)
         ESP_LOGW(TAG, "Wi-Fi band could not be set: %s", esp_err_to_name(e));
 #endif
@@ -397,8 +410,11 @@ static void roam_cb(void *arg)
     if (esp_wifi_get_mode(&mode) != ESP_OK || mode != WIFI_MODE_STA)
         return; /* the setup network follows the station's channel: leave it be */
     wifi_scan_config_t sc = {.ssid = (uint8_t *)g_cfg.wifi_ssid};
+    watch_scan_pause(SCAN_PAUSE_MS);
     if (esp_wifi_scan_start(&sc, false) == ESP_OK)
         s_roam_scan = true;
+    else
+        watch_scan_pause(0);
 #endif
 }
 
@@ -440,10 +456,34 @@ static void roam_scan_done(void)
     free(recs);
 }
 
+/*
+ * Shorter dwell per channel than the defaults (120 ms active, 360 ms
+ * passive): with 5 GHz there are about 40 channels, many of them passive
+ * (DFS), and Bluetooth takes its share of the radio meanwhile, so a scan
+ * took 25 s. The setup network is served between channels.
+ */
+static void scan_params_apply(void)
+{
+    wifi_scan_default_params_t p = {
+        .scan_time = {.active = {.min = 20, .max = 60}, .passive = 110},
+        .home_chan_dwell_time = 30,
+    };
+    esp_err_t e = esp_wifi_set_scan_parameters(&p);
+    if (e != ESP_OK)
+        ESP_LOGW(TAG, "scan parameters not set: %s", esp_err_to_name(e));
+}
+
+/* Joins with the station settings; DROP scanning gives way meanwhile. */
+static esp_err_t join(void)
+{
+    watch_scan_pause(JOIN_PAUSE_MS);
+    return esp_wifi_connect();
+}
+
 static void retry_cb(void *arg)
 {
     if (!s_testing && g_cfg.configured && g_cfg.wifi_ssid[0])
-        esp_wifi_connect();
+        join();
 }
 
 static void on_time_sync(struct timeval *tv) { clock_set_from_system(); }
@@ -453,21 +493,24 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         band_apply(&g_cfg);
         if (g_cfg.configured && g_cfg.wifi_ssid[0])
-            esp_wifi_connect();
+            join();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
-        if (s_roam_scan)
+        if (s_roam_scan) {
+            watch_scan_pause(0);
             roam_scan_done();
+        }
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         wifi_event_sta_disconnected_t *d = data;
         bool was_up = xEventGroupGetBits(s_ev) & BIT_GOT_IP;
         s_last_reason = d->reason;
         s_channel = 0;
+        watch_scan_pause(0);
         xEventGroupClearBits(s_ev, BIT_GOT_IP);
         xEventGroupSetBits(s_ev, BIT_STA_FAIL);
         if (s_testing)
             return;
         if (s_roaming && d->reason == WIFI_REASON_ASSOC_LEAVE) {
-            esp_wifi_connect(); /* to the 5 GHz access point chosen */
+            join(); /* to the 5 GHz access point chosen */
             return;
         }
         if (s_roaming) { /* it did not work: back to the usual settings */
@@ -483,6 +526,7 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *e = data;
         xEventGroupSetBits(s_ev, BIT_GOT_IP);
+        watch_scan_pause(0);
         s_backoff_s = 2;
         if (s_testing)
             return;
@@ -519,10 +563,15 @@ void net_ap(bool on, const char *ssid)
         ap.ap.channel = 1; /* follows the station's channel when it is connected */
         ap.ap.authmode = WIFI_AUTH_OPEN;
         ap.ap.max_connection = 4;
+        s_ap_on = true;
         esp_wifi_set_mode(WIFI_MODE_APSTA);
         esp_wifi_set_config(WIFI_IF_AP, &ap);
+        band_apply(&g_cfg);
     } else {
+        s_ap_on = false;
         esp_wifi_set_mode(WIFI_MODE_STA);
+        band_apply(&g_cfg);
+        esp_timer_start_once(s_roam_soon, 15 * 1000000LL); /* back to 5 GHz if it can */
     }
 }
 
@@ -540,7 +589,12 @@ char *net_scan_json(void)
         return NULL;
     }
     o += snprintf(out + o, cap - o, "[");
-    if (esp_wifi_scan_start(NULL, true) == ESP_OK && esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
+    /* Back to the setup network's channel between channels, even with Bluetooth on. */
+    wifi_scan_config_t sc = {.coex_background_scan = true, .home_chan_dwell_time = 30};
+    watch_scan_pause(SCAN_PAUSE_MS);
+    esp_err_t se = esp_wifi_scan_start(&sc, true);
+    watch_scan_pause(0);
+    if (se == ESP_OK && esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
         int listed = 0;
         for (int i = 0; i < n; i++) {
             const char *ssid = (const char *)recs[i].ssid;
@@ -621,9 +675,12 @@ bool net_test(const struct config *c, char *msg, size_t n)
     bool joined = false;
     while (!joined && tries < 3 && esp_timer_get_time() < deadline) {
         xEventGroupClearBits(s_ev, BIT_GOT_IP | BIT_STA_FAIL);
-        esp_err_t e = esp_wifi_connect();
-        tries++;
-        if (e != ESP_OK)
+        esp_err_t e = join();
+        if (e != ESP_ERR_WIFI_CONN) /* else the driver is still at the last try: wait for it */
+            tries++;
+        else if (tries == 0)
+            tries = 1;
+        if (e != ESP_OK && e != ESP_ERR_WIFI_CONN)
             ESP_LOGW(TAG, "test: connect: %s", esp_err_to_name(e));
         for (;;) {
             int64_t left_ms = (deadline - esp_timer_get_time()) / 1000;
@@ -709,7 +766,7 @@ restore:
     if (g_cfg.configured && g_cfg.wifi_ssid[0]) {
         band_apply(&g_cfg);
         sta_config_apply(&g_cfg);
-        esp_wifi_connect();
+        join();
     }
     return ok;
 }
@@ -733,6 +790,8 @@ void net_init(void)
     const esp_timer_create_args_t ra = {.callback = roam_cb, .name = "wifi_5g"};
     esp_timer_create(&ra, &s_roam_timer);
     esp_timer_start_periodic(s_roam_timer, ROAM_CHECK_US);
+    const esp_timer_create_args_t rs = {.callback = roam_cb, .name = "wifi_5g_soon"};
+    esp_timer_create(&rs, &s_roam_soon);
     esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL);
     const esp_timer_create_args_t ta = {.callback = retry_cb, .name = "wifi_retry"};
     esp_timer_create(&ta, &s_retry_timer);
@@ -741,6 +800,7 @@ void net_init(void)
     if (g_cfg.configured)
         sta_config_apply(&g_cfg);
     ESP_ERROR_CHECK(esp_wifi_start());
+    scan_params_apply();
     xTaskCreate(publisher_task, "mqtt_out", 4096, NULL, 2, &s_pub_task);
 }
 
