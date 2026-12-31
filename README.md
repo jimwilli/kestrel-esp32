@@ -37,8 +37,8 @@ broker as CBOR, over Wi-Fi.
 
 ## ESP32-C5
 
-The C5 build (branch `C5`) is for an ESP32-C5 with 16 MB flash and PSRAM,
-such as the ESP32-C5HR8 board. It adds:
+The C5 build (branch `C5`) is for an ESP32-C5 with 16 MB or 8 MB flash and
+PSRAM, such as the ESP32-C5HR8 board. It adds:
 
 * **Firmware updates over HTTPS.** The gateway reads a manifest from an
   HTTPS site, using HTTP basic authentication, and installs a different
@@ -65,7 +65,18 @@ such as the ESP32-C5HR8 board. It adds:
   cut off); the chosen band applies again when it closes. Scanning for DROPs
   pauses during Wi-Fi scans and joins, because the two share the radio: a
   scan of both bands took 25 s with it running and 3 s without.
-* **Flash cache.** A 9.9 MB partition holds every message until the broker
+* **Encrypted settings.** NVS (settings, logins, the Wi-Fi password) is
+  encrypted with keys derived from an HMAC key in eFuse block KEY5. The
+  first boot generates the key and burns it, read-protected: no software can
+  read it, and it never leaves the chip. Burning it is permanent; it uses
+  one of the six key blocks and blocks nothing else (Secure Boot can follow
+  later, but only after this key: see [docs/provisioning.md](docs/provisioning.md)).
+* **Provisioning.** A board can be flashed with shared defaults (Wi-Fi,
+  broker, a provisioning login) in a `provision` partition, which the first
+  boot moves into the encrypted NVS and erases. The board then checks in on
+  `provision/gateway/<id>/...` and is given its own login and topic over
+  MQTT. See [docs/provisioning.md](docs/provisioning.md).
+* **Flash cache.** A 9.9 MB partition (1.8 MB with 8 MB flash) holds every message until the broker
   acknowledges it, which is days of readings from four DROPs. If it fills up,
   the oldest sector (4 KB) is erased first. How far sending has got is saved
   every 25 messages or every minute, so after a power cut a few messages may
@@ -74,8 +85,14 @@ such as the ESP32-C5HR8 board. It adds:
 The interface for the server side (manifest, topics, settings keys) is in
 [docs/command-center.md](docs/command-center.md).
 
-Partitions (`partitions_c5.csv`): NVS 64 KB, two 3 MB app slots, and the
-cache. The GPS is wired to GPIO23 (from GPS TXD), GPIO24 (to GPS RXD) and
+Partitions (`partitions_c5.csv`, `partitions_c5_8mb.csv`): the table at
+0x10000 (room for a bootloader signed for Secure Boot), NVS 64 KB, the
+16 KB provisioning partition, two 3 MB app slots, and the cache. Boards
+flashed with the older layout (table at 0x8000) must be flashed over USB
+once: an update over the air cannot move the partition table, and the
+settings start over (NVS moved, and is now encrypted). Do not offer this firmware to them as an
+update: it would not find its partitions, restart before reaching the
+broker, and go back to the earlier firmware. The GPS is wired to GPIO23 (from GPS TXD), GPIO24 (to GPS RXD) and
 GPIO4 (PPS). The setup button is the BOOT button (GPIO28).
 
 ## Setup
@@ -120,7 +137,9 @@ The page sets:
 and shows the result. **Save and restart** stores them in NVS and restarts.
 Saved passwords and secrets are never shown; leave one blank to keep it.
 Settings are stored unencrypted in the ESP32's flash, so anyone holding the
-board can read them.
+board can read them, except in the C5 build, which encrypts them (above).
+Until Secure Boot is on, someone holding a C5 board can still flash their own
+firmware and have it decrypt them.
 
 ## MQTT topics
 
@@ -256,6 +275,16 @@ ESP-IDF v6.1. Any ESP32 with Bluetooth LE and Wi-Fi (ESP32, -S3, -C3, -C5,
     idf.py build
     idf.py -p /dev/ttyACM0 flash monitor
 
+C5 boards with 8 MB flash use a build directory of their own:
+
+    idf.py -B build-8mb -D SDKCONFIG=build-8mb/sdkconfig \
+        -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.c5-8mb" set-target esp32c5 build
+    idf.py -B build-8mb -p /dev/ttyACM0 flash
+    tools/provision_image.py ~/projects/defaults.json --port /dev/ttyACM0   # optional
+
+NVS encryption cannot be tried with virtual eFuses: the HMAC hardware reads
+only the real eFuses, so the first boot of a C5 build burns the real KEY5.
+
 The firmware version is `git describe --always --tags --dirty` of the
 checkout it was built from: tag releases (`git tag v1.2.0`) and build from a
 clean checkout. The image to serve for updates is `build/kestrel-esp32.bin`;
@@ -277,6 +306,8 @@ and the GPS (on or off, UART, pins, first baud rate).
     main/setup.c        setup access point, settings page, setup button
     main/gps.c          GPS receiver: NMEA, UBX set-up, time pulse
     main/config.c       settings in NVS
+    main/provision.c    first-boot import of the provisioning partition
+    tools/provision_image.py  builds and flashes the provisioning data
     main/cbor.c         CBOR encoder
     components/kestrel  LiNK framing, checksum and DROP profile (shared with
                         jimwilli/kestrel)

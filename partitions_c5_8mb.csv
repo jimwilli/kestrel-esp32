@@ -1,0 +1,14 @@
+# ESP32-C5 with 8 MB flash: two 3 MB app slots for OTA updates and a
+# ring log ("cache") that keeps telemetry while there is no network.
+# The table is at 0x10000 (CONFIG_PARTITION_TABLE_OFFSET), leaving room for
+# a bootloader signed for Secure Boot. "provision" holds the settings written
+# when the board is flashed, until the first boot moves them into NVS.
+# 0x28000-0x30000 is kept free (e.g. virtual eFuses in test builds).
+# Name,    Type, SubType, Offset,   Size
+nvs,       data, nvs,     0x11000,  0x10000
+otadata,   data, ota,     0x21000,  0x2000
+phy_init,  data, phy,     0x23000,  0x1000
+provision, data, 0x41,    0x24000,  0x4000
+ota_0,     app,  ota_0,   0x30000,  0x300000
+ota_1,     app,  ota_1,   0x330000, 0x300000
+cache,     data, 0x40,    0x630000, 0x1d0000

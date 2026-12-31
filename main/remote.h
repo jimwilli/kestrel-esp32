@@ -12,6 +12,10 @@
 
 #include <stddef.h>
 
+#include "config.h"
+
+struct cJSON;
+
 enum { REMOTE_CONFIG = 0, REMOTE_CMD = 1 };
 
 void remote_init(void);
@@ -27,6 +31,12 @@ void remote_reject(int kind, const char *why);
 
 /* Publishes a reply: {"cmd": cmd, "id": id, "ok": ok, ...fields, "message": msg}. */
 void remote_reply(const char *cmd, const char *id, int ok, const char *state, const char *msg);
+
+/*
+ * Changes c by the settings in j (the keys of config/set; "id" is skipped).
+ * Returns NULL, or what is wrong. Does not validate: see config_validate().
+ */
+const char *remote_apply_json(const struct cJSON *j, struct config *c);
 
 /* Saves what must survive and restarts in about a second. */
 void remote_restart(const char *why);

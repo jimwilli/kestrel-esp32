@@ -262,8 +262,7 @@ static const char *apply_pem(const cJSON *it, char **pem)
     return NULL;
 }
 
-/* Changes c by the settings in j. Returns NULL, or what is wrong. */
-static const char *apply_json(const cJSON *j, struct config *c)
+const char *remote_apply_json(const cJSON *j, struct config *c)
 {
     static char err[96];
     const cJSON *it;
@@ -395,7 +394,7 @@ static void handle_config(const char *data, size_t len)
     c.ca_pem = dup_or_null(g_cfg.ca_pem);
     c.ota_ca_pem = dup_or_null(g_cfg.ota_ca_pem);
     config_unlock();
-    const char *err = apply_json(j, &c);
+    const char *err = remote_apply_json(j, &c);
     cJSON_Delete(j);
     if (!err)
         err = config_validate(&c);

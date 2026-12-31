@@ -1,9 +1,11 @@
 CONFIG_BT_LE_MAX_CONNECTIONS=4
 
-# ESP32-C5HR8: 16 MB flash, 8 MB PSRAM in the package.
+# ESP32-C5HR8: 16 MB flash (8 MB boards: sdkconfig.c5-8mb), 8 MB PSRAM in the package.
 CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_c5.csv"
+# Room before the table for a bootloader signed for Secure Boot v2.
+CONFIG_PARTITION_TABLE_OFFSET=0x10000
 CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=n
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_USE_MALLOC=y
@@ -14,3 +16,12 @@ CONFIG_SPIRAM_SPEED_80M=y
 # OTA updates: a new image runs on trial until it reaches the MQTT broker;
 # if it restarts first, the bootloader returns to the previous one.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# Encrypted NVS (settings, logins, Wi-Fi password). The keys are derived
+# from an HMAC key in eFuse block KEY5, which the first boot generates and
+# burns (read-protected). Burn it before Secure Boot is turned on: after
+# that, no new eFuse key can be read-protected. KEY0-KEY2 stay for Secure
+# Boot key digests, KEY3 for a flash encryption key.
+CONFIG_NVS_ENCRYPTION=y
+CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC=y
+CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID=5

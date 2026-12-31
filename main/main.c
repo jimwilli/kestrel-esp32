@@ -15,6 +15,7 @@
 #include "net.h"
 #include "nvs_flash.h"
 #include "ota.h"
+#include "provision.h"
 #include "remote.h"
 #include "report.h"
 #include "setup.h"
@@ -28,8 +29,13 @@ static void host_task(void *param)
 
 void app_main(void)
 {
-    esp_err_t err = nvs_flash_init(); /* settings, and Wi-Fi/Bluetooth calibration */
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+    /* Settings, and Wi-Fi/Bluetooth calibration. With NVS encryption, the
+       first boot burns the key (an HMAC key in eFuse, never readable) and
+       NVS written before without encryption cannot be read: it is erased,
+       and the board starts from its provisioning data or the setup page. */
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK) {
+        ESP_LOGW("main", "NVS unusable (%s); erasing it", esp_err_to_name(err));
         ESP_ERROR_CHECK(nvs_flash_erase());
         err = nvs_flash_init();
     }
@@ -38,6 +44,7 @@ void app_main(void)
     setenv("TZ", "UTC0", 1);
     tzset();
     config_load();
+    provision_import();
 
     printf("\nKestrel DROP gateway %s\n", gateway_id());
     if (g_cfg.configured)
