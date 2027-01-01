@@ -78,7 +78,9 @@ Later updates over USB:
 
 A board whose app doesn't verify restarts over and over, and USB may drop
 out while flashing it. Hold BOOT while plugging it in: it then waits in
-(Secure) Download Mode, and `secure_board.sh flash` works.
+(Secure) Download Mode, and `secure_board.sh flash` works. Then unplug it
+and plug it in again without BOOT: until it is powered off it keeps
+starting in download mode, and Secure Download Mode can't start the app.
 
 ## Lost or compromised keys
 
