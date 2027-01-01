@@ -35,7 +35,7 @@ esp32-dev's vTPM, the backups in `offline-only/`, the flash encryption key in
 - The chip no longer encrypts what it is sent over USB: images are encrypted
   on the host with the shared key (`secure_board.sh flash`).
 - The partition table can change (it is written encrypted like the
-  bootloader). Partitions not marked `encrypted`, such as `provision`, `nvs`
+  bootloader; otadata is encrypted too). Partitions not marked `encrypted`, such as `provision`, `nvs`
   and `cache`, are written in plain, so `provision_image.py` works as before.
 - OTA images are the signed, **unencrypted** app: the running firmware
   encrypts as it writes. The OTA pipeline must sign with `tools/sign.sh`.
@@ -75,6 +75,10 @@ Later updates over USB:
 
     tools/secure_board.sh flash build-secure              # bootloader, table, app
     tools/secure_board.sh flash build-secure --app-only   # app (and otadata)
+
+A board whose app doesn't verify restarts over and over, and USB may drop
+out while flashing it. Hold BOOT while plugging it in: it then waits in
+(Secure) Download Mode, and `secure_board.sh flash` works.
 
 ## Lost or compromised keys
 

@@ -114,17 +114,21 @@ first-flash)
     [ "$(field KEY_PURPOSE_3)" = XTS_AES_128_KEY ] || die "KEY3 holds no flash encryption key: run burn first"
     for i in 0 1 2; do [ "$(field KEY_PURPOSE_$i)" = SECURE_BOOT_DIGEST$i ] || die "KEY$i holds no Secure Boot digest: run burn first"; done
     sign_images "${2:?build directory}"
-    esptool -p "$PORT" --chip $CHIP --no-stub write-flash --flash-mode keep --flash-size keep --flash-freq keep \
+    # no-reset: the board waits in download mode. Start its first boot by
+    # opening the console (which resets it) and keep the console open: a
+    # reset while it encrypts the flash can ruin the board.
+    esptool -p "$PORT" --chip $CHIP --no-stub --after no-reset write-flash --flash-mode keep --flash-size keep --flash-freq keep \
         "$bl_off" "$tmp/bootloader.bin" "$pt_off" "$tmp/table.bin" "$ota_off" "$tmp/otadata.bin" "$app_off" "$tmp/app.bin"
-    echo "Written. On this boot the bootloader encrypts the flash and turns on Secure Boot,"
-    echo "then restarts (about a minute). Watch the console."
+    echo "Written. Open the console to start the first boot: the bootloader encrypts the"
+    echo "flash, turns on Secure Boot and restarts. Don't unplug or reopen the port meanwhile."
     ;;
 flash)
     sign_images "${2:?build directory}"
     fe_key
     enc() { espsecure encrypt-flash-data --aes-xts --keyfile "$tmp/fe.bin" --address "$1" --output "$tmp/$2.enc" "$tmp/$2.bin" >/dev/null; }
-    enc "$app_off" app
-    files=("$ota_off" "$tmp/otadata.bin" "$app_off" "$tmp/app.enc")
+    # otadata is always encrypted (the bootloader encrypts it unconditionally).
+    enc "$app_off" app; enc "$ota_off" otadata
+    files=("$ota_off" "$tmp/otadata.enc" "$app_off" "$tmp/app.enc")
     if [ "${3:-}" != --app-only ]; then
         enc "$bl_off" bootloader; enc "$pt_off" table
         files=("$bl_off" "$tmp/bootloader.enc" "$pt_off" "$tmp/table.enc" "${files[@]}")
