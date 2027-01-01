@@ -9,6 +9,7 @@
 #include "box.h"
 #include "cache.h"
 #include "config.h"
+#include "display.h"
 #include "esp_log.h"
 #include "gps.h"
 #include "nimble/nimble_port.h"
@@ -52,6 +53,7 @@ void app_main(void)
 #ifdef CONFIG_KESTREL_BOX_SELFTEST
     box_selftest();
 #endif
+    display_init(); /* shows the fingerprint, for boards without a console */
     if (g_cfg.configured)
         printf("Wi-Fi \"%s\"; MQTT %s%s%s:%u; hold BOOT for 3 s for setup.\n", g_cfg.wifi_ssid,
                g_cfg.host[0] ? scheme_name(g_cfg.scheme) : "(none)",

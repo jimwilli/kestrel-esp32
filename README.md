@@ -92,8 +92,13 @@ flashed with the older layout (table at 0x8000) must be flashed over USB
 once: an update over the air cannot move the partition table, and the
 settings start over (NVS moved, and is now encrypted). Do not offer this firmware to them as an
 update: it would not find its partitions, restart before reaching the
-broker, and go back to the earlier firmware. The GPS is wired to GPIO23 (from GPS TXD), GPIO24 (to GPS RXD) and
-GPIO4 (PPS). The setup button is the BOOT button (GPIO28).
+broker, and go back to the earlier firmware. Wiring (Seeed XIAO ESP32-C5): GPS on GPIO12 / D7 (from GPS TXD), GPIO11 / D6
+(to GPS RXD) and GPIO10 / D10 (PPS); I2C on GPIO23 / D4 (SDA) and GPIO24 / D5
+(SCL), at 100 kHz, for a 128x64 OLED (SSD1306 or SH1106, at 0x3C or 0x3D)
+and a pressure sensor. The setup button is the BOOT button (GPIO28). The
+bus is scanned at each boot and the addresses found are printed. The display
+shows the gateway's key fingerprint, for approval without a console, and its
+connection state.
 
 ## Setup
 

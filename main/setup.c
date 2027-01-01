@@ -764,6 +764,9 @@ static void setup_stop_locked(void)
     printf("\nSetup network \"%s\" closed.\n", s_ssid);
 }
 
+bool setup_active(void) { return s_active; }
+const char *setup_ssid(void) { return s_ssid; }
+
 void setup_start(void)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);

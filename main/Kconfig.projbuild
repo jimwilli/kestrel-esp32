@@ -67,21 +67,21 @@ menu "Kestrel DROP watcher"
         int "GPIO to the GPS RXD"
         range 0 48
         default 21 if IDF_TARGET_ESP32C3
-        default 24 if IDF_TARGET_ESP32C5
+        default 11 if IDF_TARGET_ESP32C5
         default 17
 
     config KESTREL_GPS_RX_GPIO
         int "GPIO from the GPS TXD"
         range 0 48
         default 20 if IDF_TARGET_ESP32C3
-        default 23 if IDF_TARGET_ESP32C5
+        default 12 if IDF_TARGET_ESP32C5
         default 16
 
     config KESTREL_GPS_PPS_GPIO
         int "GPIO from the GPS PPS (time pulse); -1 for none"
         range -1 48
         default 10 if IDF_TARGET_ESP32C3
-        default 4 if IDF_TARGET_ESP32C5
+        default 10 if IDF_TARGET_ESP32C5
         default -1
 
     config KESTREL_GPS_BAUD
@@ -95,6 +95,53 @@ menu "Kestrel DROP watcher"
         help
             Airborne <1g suits balloons and slow aircraft: no altitude limit
             below 50 km and no assumption of ground contact.
+
+    endif
+
+    config KESTREL_I2C
+        bool "I2C bus for a display and a pressure sensor"
+        default y if IDF_TARGET_ESP32C5
+        default n
+
+    if KESTREL_I2C
+
+    config KESTREL_I2C_SDA_GPIO
+        int "I2C SDA GPIO"
+        range 0 48
+        default 23 if IDF_TARGET_ESP32C5
+        default 8
+
+    config KESTREL_I2C_SCL_GPIO
+        int "I2C SCL GPIO"
+        range 0 48
+        default 24 if IDF_TARGET_ESP32C5
+        default 9
+
+    config KESTREL_I2C_HZ
+        int "I2C clock, Hz"
+        range 10000 400000
+        default 100000
+
+    config KESTREL_DISPLAY
+        bool "128x64 OLED display (found at 0x3C or 0x3D)"
+        default y
+        help
+            Shows the gateway's key fingerprint and connection state.
+            Nothing happens if no display answers.
+
+    choice KESTREL_DISPLAY_CONTROLLER
+        prompt "Display controller"
+        depends on KESTREL_DISPLAY
+        default KESTREL_DISPLAY_SSD1306
+        help
+            Most 0.96" modules are SSD1306, most 1.3" ones SH1106. If the
+            picture is shifted about 2 pixels or has noise along one edge,
+            choose the other.
+        config KESTREL_DISPLAY_SSD1306
+            bool "SSD1306"
+        config KESTREL_DISPLAY_SH1106
+            bool "SH1106"
+    endchoice
 
     endif
 

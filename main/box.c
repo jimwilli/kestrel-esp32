@@ -154,6 +154,8 @@ void box_init(void)
     printf("Gateway %s key fingerprint: %s\n", gateway_id(), s_fp);
 }
 
+const char *box_fingerprint(void) { return s_ready ? s_fp : ""; }
+
 void box_info(cJSON *obj)
 {
     if (!s_ready)

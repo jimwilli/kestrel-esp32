@@ -11,6 +11,9 @@
 #ifndef PROVISION_H
 #define PROVISION_H
 
+/* The topic prefix a provisioned gateway uses until it is approved. */
+#define PROVISION_TOPIC "provision"
+
 /* Imports and erases the provisioning data, if any. Call after config_load(). */
 void provision_import(void);
 

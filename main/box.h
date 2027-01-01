@@ -18,6 +18,9 @@ struct cJSON;
 /* Loads or makes the key and prints its fingerprint. Call after NVS is up. */
 void box_init(void);
 
+/* The fingerprint, XXXX-XXXX-XXXX-XXXX ("" before box_init or if it failed). */
+const char *box_fingerprint(void);
+
 /* Adds "box": {"v": 1, "pub": ..., "fp": ...} to the object (info). */
 void box_info(struct cJSON *obj);
 
