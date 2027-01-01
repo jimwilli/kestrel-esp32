@@ -2,6 +2,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 #include <strings.h>
 
@@ -146,6 +147,22 @@ static const struct bool_field BOOL_FIELDS[] = {
 
 #define FIELD(c, off) ((char *)(c) + (off))
 
+/* A header whose value is never shown, even if it was saved without the
+   secret flag: info is readable by every user of the gateway's topic. */
+static bool looks_secret(const char *name)
+{
+    static const char *const WORDS[] = {"secret", "token", "auth", "password", "key", "cookie"};
+    char low[CFG_STR];
+    size_t i;
+    for (i = 0; name[i] && i < sizeof low - 1; i++)
+        low[i] = (char)tolower((unsigned char)name[i]);
+    low[i] = '\0';
+    for (i = 0; i < sizeof WORDS / sizeof *WORDS; i++)
+        if (strstr(low, WORDS[i]))
+            return true;
+    return false;
+}
+
 /* The settings, with passwords and secret header values left out. */
 static cJSON *config_json(const struct config *c)
 {
@@ -181,7 +198,7 @@ static cJSON *config_json(const struct config *c)
         snprintf(value, sizeof value, "%.*s", (int)vl, v);
         cJSON *h = cJSON_CreateObject();
         cJSON_AddStringToObject(h, "name", name);
-        if (sec)
+        if (sec || looks_secret(name))
             cJSON_AddNullToObject(h, "value");
         else
             cJSON_AddStringToObject(h, "value", value);
@@ -396,6 +413,10 @@ static void handle_config(const char *data, size_t len)
     config_unlock();
     const char *err = remote_apply_json(j, &c);
     cJSON_Delete(j);
+    /* Over MQTT the topic prefix is one level: the command center subscribes
+       to +/gateway/+/..., which would not match a prefix with a "/". */
+    if (!err && strchr(c.topic, '/') && strcmp(c.topic, g_cfg.topic) != 0)
+        err = "The topic prefix must be one level (no /).";
     if (!err)
         err = config_validate(&c);
     if (err) {

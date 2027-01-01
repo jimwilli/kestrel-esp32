@@ -136,11 +136,11 @@ an out-of-range value rejects it all, and nothing changes.
 | `path` | string ≤ 64 | WebSocket path | restart |
 | `user`, `pass` | string ≤ 64 | broker login | restart |
 | `client_id` | string ≤ 64 | | restart |
-| `topic` | string ≤ 64 | topic prefix; no `#` or `+` | restart |
+| `topic` | string ≤ 64 | topic prefix; no `#` or `+`, and over MQTT one level (no `/`) | restart |
 | `qos` | 0 or 1 | for readings | restart |
 | `keepalive` | 10–3600 | seconds | restart |
 | `ntp` | string ≤ 64 | `""`: none | restart |
-| `headers` | list of `{"name", "value", "secret"}` | replaces all extra WebSocket headers; at most 10, 1 KB in all. A secret header given without `value` (or `null`) keeps its saved value. | restart |
+| `headers` | list of `{"name", "value", "secret"}` | replaces all extra WebSocket headers; at most 10, 1 KB in all. A secret header given without `value` (or `null`) keeps its saved value. `info` and the `config` reply never show the value of a secret header, nor of one whose name contains secret, token, auth, password, key or cookie. | restart |
 | `ca_pem` | string (PEM) or `""` | broker CA; `""`: public CAs | restart |
 | `remote_config` | bool | false turns this interface off (setup page only, after that) | restart |
 | `report_s` | 10–3600 | report window, seconds | at once |
