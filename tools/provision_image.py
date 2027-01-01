@@ -15,7 +15,9 @@ WebSocket upgrade), "topic" (default "provision"), "ntp", "wifi_band", "ca_pem_f
 (docs/command-center.md), applied last.
 
 Nothing secret is printed. The image file is written with mode 600; with
---port it is flashed and then deleted:
+--port it is flashed and then deleted, and the board is restarted until it
+prints its key fingerprint (for the operator to compare on the
+administration page):
 
     tools/provision_image.py ~/projects/defaults.json --port /dev/ttyACM0
 """
@@ -92,6 +94,8 @@ def main() -> int:
     ap.add_argument("defaults", help="the defaults file (JSON)")
     ap.add_argument("-o", "--output", help="image file (default: a temporary file)")
     ap.add_argument("--port", help="flash the image to the board on this serial port, then delete it")
+    ap.add_argument("--no-wait", action="store_true",
+                    help="with --port: don't restart the board and wait for its key fingerprint")
     ap.add_argument("--offset", type=lambda x: int(x, 0), default=OFFSET,
                     help=f"the provision partition's offset (default {OFFSET:#x})")
     ap.add_argument("--size", type=lambda x: int(x, 0), default=SIZE,
@@ -121,8 +125,36 @@ def main() -> int:
                             "write-flash", f"{a.offset:#x}", path])
     finally:
         os.remove(path)
-    return r.returncode
+    if r.returncode or a.no_wait:
+        return r.returncode
+    fp = wait_fingerprint(a.port)
+    if not fp:
+        print("no key fingerprint seen within 30 s (is the console on USB?)", file=sys.stderr)
+        return 1
+    print(f"gateway {fp[0]} key fingerprint: {fp[1]}\n"
+          "Give it to the operator (label the board): the administration page asks for it.")
+    return 0
 
+
+def wait_fingerprint(port: str, seconds: float = 30) -> tuple[str, str] | None:
+    """Restarts the board and reads its console until it prints its key fingerprint."""
+    import re
+    import time
+    import serial  # pyserial, in the ESP-IDF environment
+
+    pat = re.compile(rb"Gateway ([0-9a-f]{12}) key fingerprint: ([A-Z2-7]{4}(?:-[A-Z2-7]{4}){3})")
+    with serial.Serial(port, 115200, timeout=0.2) as s:
+        s.dtr = False
+        s.rts = True
+        time.sleep(0.1)
+        s.rts = False
+        buf, end = b"", time.time() + seconds
+        while time.time() < end:
+            buf = (buf + s.read(4096))[-8192:]
+            m = pat.search(buf)
+            if m:
+                return m.group(1).decode(), m.group(2).decode()
+    return None
 
 if __name__ == "__main__":
     sys.exit(main())

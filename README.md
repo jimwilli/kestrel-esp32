@@ -307,7 +307,9 @@ and the GPS (on or off, UART, pins, first baud rate).
     main/gps.c          GPS receiver: NMEA, UBX set-up, time pulse
     main/config.c       settings in NVS
     main/provision.c    first-boot import of the provisioning partition
+    main/box.c          the gateway's X25519 key; sealed settings
     tools/provision_image.py  builds and flashes the provisioning data
+    tools/box_vectors.py      sealed settings: reference and test vectors
     main/cbor.c         CBOR encoder
     components/kestrel  LiNK framing, checksum and DROP profile (shared with
                         jimwilli/kestrel)

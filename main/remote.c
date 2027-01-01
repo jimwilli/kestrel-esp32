@@ -6,6 +6,7 @@
 #include <string.h>
 #include <strings.h>
 
+#include "box.h"
 #include "cJSON.h"
 #include "cache.h"
 #include "config.h"
@@ -405,6 +406,31 @@ static void handle_config(const char *data, size_t len)
     if (cJSON_IsString(jid))
         snprintf(id, sizeof id, "%s", jid->valuestring);
 
+    /* Settings sealed to this gateway's key: {"id": ..., "sealed": {...}} only. */
+    const cJSON *sealed = cJSON_GetObjectItemCaseSensitive(j, "sealed");
+    if (sealed) {
+        char *plain = NULL;
+        size_t plen = 0;
+        const char *e = cJSON_GetArraySize(j) != (jid ? 2 : 1)
+                            ? "A sealed message has only \"id\" and \"sealed\"."
+                            : box_open(sealed, id, &plain, &plen);
+        cJSON_Delete(j);
+        j = e ? NULL : cJSON_ParseWithLength(plain, plen);
+        if (plain) {
+            memset(plain, 0, plen);
+            free(plain);
+        }
+        if (!e && !cJSON_IsObject(j))
+            e = "The sealed settings are not a JSON object.";
+        if (e) {
+            cJSON_Delete(j);
+            ESP_LOGW(TAG, "sealed settings refused: %s", e);
+            remote_reply("config", id, 0, "rejected", e);
+            return;
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(j, "id"); /* the outer id counts */
+    }
+
     static struct config c; /* large: not on the stack */
     config_lock();
     c = g_cfg;
@@ -528,6 +554,7 @@ static void publish_info(void)
     cJSON_AddNumberToObject(ca, "dropped", cs.dropped);
     config_lock();
     cJSON_AddItemToObject(j, "config", config_json(&g_cfg));
+    box_info(j);
     config_unlock();
     send_json("info", j, true);
 }
@@ -542,6 +569,31 @@ static void handle_cmd(const char *data, size_t len)
     const cJSON *jid = cJSON_GetObjectItemCaseSensitive(j, "id");
     if (cJSON_IsString(jid))
         snprintf(id, sizeof id, "%s", jid->valuestring);
+
+    /* Settings sealed to this gateway's key: {"id": ..., "sealed": {...}} only. */
+    const cJSON *sealed = cJSON_GetObjectItemCaseSensitive(j, "sealed");
+    if (sealed) {
+        char *plain = NULL;
+        size_t plen = 0;
+        const char *e = cJSON_GetArraySize(j) != (jid ? 2 : 1)
+                            ? "A sealed message has only \"id\" and \"sealed\"."
+                            : box_open(sealed, id, &plain, &plen);
+        cJSON_Delete(j);
+        j = e ? NULL : cJSON_ParseWithLength(plain, plen);
+        if (plain) {
+            memset(plain, 0, plen);
+            free(plain);
+        }
+        if (!e && !cJSON_IsObject(j))
+            e = "The sealed settings are not a JSON object.";
+        if (e) {
+            cJSON_Delete(j);
+            ESP_LOGW(TAG, "sealed settings refused: %s", e);
+            remote_reply("config", id, 0, "rejected", e);
+            return;
+        }
+        cJSON_DeleteItemFromObjectCaseSensitive(j, "id"); /* the outer id counts */
+    }
     if (!cJSON_IsString(jc)) {
         remote_reply("?", id, 0, "rejected", "Expected {\"cmd\": \"restart\" | \"update\" | "
                      "\"info\" | \"config\"}.");

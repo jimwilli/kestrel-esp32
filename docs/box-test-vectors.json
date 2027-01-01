@@ -1,0 +1,63 @@
+{
+  "note": "Test vectors for sealed settings (docs/provisioning.md). Test keys only: never use them for real boards.",
+  "gateway": "a0b1c2d3e4f5",
+  "board_private": "l5LhPEqdF3EbrfhMaXYFC3DSJkkaPlW9drkJrnVvNIs",
+  "board_pub": "VOP5HzQkQ3tilZ7QPVLfxGUkmvnqqTN5GA5M7lUYahQ",
+  "fingerprint": "QY2S-U6I3-UH3U-USIG",
+  "ephemeral_private": "bYXdrVwzJBceMmHUts-BEp9MqUk7Cdfe8aSFWjoX9tc",
+  "nonce": "UO-MUA_kDmnZwhb6",
+  "tests": [
+    {
+      "name": "good",
+      "message": {
+        "id": "approve-0001",
+        "sealed": {
+          "v": 1,
+          "epk": "YhfUxtcDk8LPcj4NyMcIusLvryjekPWeCZaA6XwHNi4",
+          "nonce": "UO-MUA_kDmnZwhb6",
+          "ct": "zIPFxZTzkc9GuSujgouMl3pfiZUA_oKa-xBBAOshyO8k1bpVCJEfXNaly5yJZprcPla_Hwo-_V8B8cp1994duhjRSP4nv6_mGbvIPlzuMcCZ09ECuRLGDpJxRl60VRhHd4o"
+        }
+      },
+      "plaintext": "{\"user\":\"gw-a0b1c2d3e4f5\",\"pass\":\"example-password-0123456789\",\"topic\":\"balloon1\"}"
+    },
+    {
+      "name": "wrong request id in the message",
+      "message": {
+        "id": "approve-0002",
+        "sealed": {
+          "v": 1,
+          "epk": "YhfUxtcDk8LPcj4NyMcIusLvryjekPWeCZaA6XwHNi4",
+          "nonce": "UO-MUA_kDmnZwhb6",
+          "ct": "zIPFxZTzkc9GuSujgouMl3pfiZUA_oKa-xBBAOshyO8k1bpVCJEfXNaly5yJZprcPla_Hwo-_V8B8cp1994duhjRSP4nv6_mGbvIPlzuMcCZ09ECuRLGDpJxRl60VRhHd4o"
+        }
+      },
+      "plaintext": null
+    },
+    {
+      "name": "sealed for another gateway",
+      "message": {
+        "id": "approve-0001",
+        "sealed": {
+          "v": 1,
+          "epk": "YhfUxtcDk8LPcj4NyMcIusLvryjekPWeCZaA6XwHNi4",
+          "nonce": "UO-MUA_kDmnZwhb6",
+          "ct": "zIPFxZTzkc9GuSujgouMl3pfiZUA_oKa-xBBAOshyO8k1bpVCJEfXNaly5yJZprcPla_Hwo-_V8B8cp1994duhjRSP4nv6_mGbvIPlzuMcCZ06xnC2TMuuuqmv4btE_gumc"
+        }
+      },
+      "plaintext": null
+    },
+    {
+      "name": "ciphertext changed",
+      "message": {
+        "id": "approve-0001",
+        "sealed": {
+          "v": 1,
+          "epk": "YhfUxtcDk8LPcj4NyMcIusLvryjekPWeCZaA6XwHNi4",
+          "nonce": "UO-MUA_kDmnZwhb6",
+          "ct": "zYPFxZTzkc9GuSujgouMl3pfiZUA_oKa-xBBAOshyO8k1bpVCJEfXNaly5yJZprcPla_Hwo-_V8B8cp1994duhjRSP4nv6_mGbvIPlzuMcCZ09ECuRLGDpJxRl60VRhHd4o"
+        }
+      },
+      "plaintext": null
+    }
+  ]
+}

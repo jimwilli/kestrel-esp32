@@ -81,6 +81,10 @@ topics, so a message left on the broker is not applied again after each
 reconnection: publish with retain off. Messages may be up to 24 KB. The
 broker should let only the command center publish to these topics.
 
+Settings can also arrive **sealed** to the gateway's own key, as
+`{"id": ..., "sealed": {...}}`; see [provisioning.md](provisioning.md),
+section 4. `info` carries the key as `"box"`.
+
 Every request may carry `"id"` (a string up to 64 characters). It is echoed
 in the replies to that request, so the command center can match them.
 

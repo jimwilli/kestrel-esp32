@@ -54,7 +54,12 @@ settings with passwords and secret headers left out.
 3. A provisioned board's MQTT **client ID is its gateway ID** (12 hex digits
    of the Wi-Fi MAC, e.g. `10bda3cf522c`), so the broker can limit the
    provisioning login to the gateway's own topics. `remote_config` is on.
-4. The gateway joins the Wi-Fi and connects to the broker. It publishes
+4. It makes its X25519 key pair if it has none (section 4) and prints the
+   key's fingerprint on the console: `Gateway <id> key fingerprint:
+   XXXX-XXXX-XXXX-XXXX`, at every boot. `provision_image.py --port` restarts
+   the board after flashing and prints it; give it to the operator, for
+   example on a label.
+5. The gateway joins the Wi-Fi and connects to the broker. It publishes
    `provision/gateway/<id>/status` (`online`, retained, with `offline` as its
    last will) and `provision/gateway/<id>/info` (retained JSON: firmware,
    Wi-Fi, cache, settings without passwords), and subscribes to
@@ -130,11 +135,10 @@ receive what is sent to it, **including that board's new login**. The broker
 cannot tell them apart, and checking the MAC does not help, since the real
 board exists and the impostor uses its ID. Mosquitto drops the earlier of two
 connections with the same client ID, so the real board goes offline and
-online repeatedly, which the page can show. Until this is closed (a proposal:
-the board publishes an X25519 public key in `info` and shows a fingerprint
-on its console, the operator compares it, and the page encrypts the login to
-that key), keep the provisioning client disabled except while boards are
-being set up.
+online repeatedly, which the page can show. **Sealed settings** (section 4)
+close this: the page encrypts the login to the board's own key, after the
+operator has compared its fingerprint. Until the page seals, keep the
+provisioning client disabled except while boards are being set up.
 
 ### Gateway logins
 
@@ -230,3 +234,64 @@ approval with who made it (as it logs other changes).
   `<topic>/gateway/<id>/config/set`, and delete the old client after the
   gateway replies `kept`. The page needs write access to
   `+/gateway/+/config/set` for this; add it when this is built.
+
+## 4. Sealed settings
+
+The page encrypts the gateway's login to a key that only that board holds,
+so that whoever else holds the provisioning login cannot read it. Version 1,
+agreed with the broker session. All binary values are base64url without
+padding (RFC 4648 §5). `tools/box_vectors.py` is a reference implementation
+(`seal()`, `fingerprint()`, `same_fingerprint()`) and writes the test vectors
+in [box-test-vectors.json](box-test-vectors.json); the firmware checks
+itself against them with `CONFIG_KESTREL_BOX_SELFTEST`.
+
+### The board's key
+
+* An X25519 key pair (RFC 7748), made at the first boot that finds none.
+  The private key is kept in NVS (encrypted on the C5), namespace `box`. It
+  changes only when NVS is wiped, that is with a new setup.
+* In `info`: `"box": {"v": 1, "pub": "<32 bytes>", "fp": "<fingerprint>"}`.
+* **Fingerprint:** SHA-256 over `kestrel-gw-key-v1` || 0x00 || gateway ID
+  (12 lowercase hex ASCII) || 0x00 || public key (32 bytes); the first 10
+  bytes in RFC 4648 base32 (upper case, 16 characters), shown as 4 groups
+  of 4 joined by `-`. It covers the gateway ID.
+
+### What the page does
+
+1. Takes `pub` from the gateway's retained `info`, checks that it decodes to
+   exactly 32 bytes, and computes the fingerprint itself. It never trusts
+   `info`'s `fp`: an impostor can publish its own `info`.
+2. Approves only when the fingerprint the operator types matches, ignoring
+   case, spaces and dashes. It decides on the gateway ID and `pub` as they
+   are at that moment; if `pub` changed since it was shown, it asks again.
+3. Once sealing exists, it never sends a plain login to a gateway whose
+   `info` has `"box"`.
+
+### The message
+
+On `<prefix>/gateway/<id>/config/set`, QoS 1, not retained; nothing else
+next to `id` and `sealed`:
+
+```json
+{"id": "<request id>", "sealed": {"v": 1, "epk": "<32 bytes>", "nonce": "<12 bytes>", "ct": "<ciphertext and 16-byte tag>"}}
+```
+
+* `epk`: the public half of a fresh X25519 key pair for each message;
+  shared = X25519(ephemeral private, board public). An all-zero shared
+  secret is refused.
+* key = HKDF-SHA256(IKM = shared, salt = `epk` || board public,
+  info = `kestrel-gw-provision-v1`), 32 bytes.
+* AES-256-GCM with a random 12-byte nonce and a 16-byte tag.
+* AAD: `kestrel-gw-provision-v1` || 0x00 || gateway ID || 0x00 || request id
+  (the outer `id`, UTF-8, at most 64 characters). A message opened by another
+  board, or moved to another request, fails.
+* Plaintext: a JSON object of ordinary config/set keys, e.g.
+  `{"user": "gw-<id>", "pass": "...", "topic": "<topic>"}`. An `id` inside it
+  is ignored.
+
+The gateway applies the plaintext exactly like a plain config/set (the same
+checks, the same trial). If it cannot open the message it replies
+`{"cmd": "config", "id": "<request id>", "ok": false, "state": "rejected",
+"message": "Could not decrypt the sealed settings."}`. Plain config/set
+still works; refusing plain passwords can be switched on later, once the
+page seals.

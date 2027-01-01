@@ -98,4 +98,11 @@ menu "Kestrel DROP watcher"
 
     endif
 
+config KESTREL_BOX_SELFTEST
+    bool "Check sealed settings against the test vectors at boot"
+    default n
+    help
+        Opens the test vectors of docs/box-test-vectors.json at every boot
+        and prints PASS or FAIL for each. For testing the firmware; leave off.
+
 endmenu

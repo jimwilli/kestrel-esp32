@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <time.h>
 
+#include "box.h"
 #include "cache.h"
 #include "config.h"
 #include "esp_log.h"
@@ -47,6 +48,10 @@ void app_main(void)
     provision_import();
 
     printf("\nKestrel DROP gateway %s\n", gateway_id());
+    box_init(); /* prints the key fingerprint */
+#ifdef CONFIG_KESTREL_BOX_SELFTEST
+    box_selftest();
+#endif
     if (g_cfg.configured)
         printf("Wi-Fi \"%s\"; MQTT %s%s%s:%u; hold BOOT for 3 s for setup.\n", g_cfg.wifi_ssid,
                g_cfg.host[0] ? scheme_name(g_cfg.scheme) : "(none)",
