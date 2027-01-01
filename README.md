@@ -140,6 +140,10 @@ Settings are stored unencrypted in the ESP32's flash, so anyone holding the
 board can read them, except in the C5 build, which encrypts them (above).
 Until Secure Boot is on, someone holding a C5 board can still flash their own
 firmware and have it decrypt them.
+Secure Boot and flash encryption for C5 boards (only our signed firmware
+runs; USB flashing still works with signed, encrypted images): see
+[docs/secure-boot.md](docs/secure-boot.md), `sdkconfig.secure` and
+`tools/secure_board.sh`.
 
 ## MQTT topics
 

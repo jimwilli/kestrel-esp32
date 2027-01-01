@@ -1,0 +1,25 @@
+# Secure Boot v2 and flash encryption (Release mode), added on top of the
+# board's defaults:
+#   idf.py -B build-secure -D SDKCONFIG=build-secure/sdkconfig \
+#     -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.c5-8mb;sdkconfig.secure" \
+#     set-target esp32c5 build
+# See docs/secure-boot.md before burning a board: the eFuses are permanent.
+
+CONFIG_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_V2_ENABLED=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+# Images are signed afterwards with the key in the TPM (kestrel-secrets/tools/sign.sh).
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=n
+
+# Flash encryption with the key burned into KEY3 by the host (one key for all
+# boards, kept in kestrel-secrets/fe/). The bootloader finds it there and does
+# not make its own.
+CONFIG_SECURE_FLASH_ENC_ENABLED=y
+CONFIG_SECURE_FLASH_ENCRYPTION_KEY_SOURCE_EFUSES=y
+CONFIG_SECURE_FLASH_ENCRYPTION_AES128=y
+CONFIG_SECURE_FLASH_ENCRYPTION_MODE_RELEASE=y
+CONFIG_SECURE_FLASH_PSEUDO_ROUND_FUNC=y
+
+# USB download mode stays, in Secure Download Mode: flashing (pre-encrypted,
+# signed images) still works; reading flash and burning eFuses do not.
+CONFIG_SECURE_ENABLE_SECURE_ROM_DL_MODE=y
