@@ -116,18 +116,25 @@ Requirements:
 * **No client ID on the provisioning client.** All boards share it; each
   connects with its own gateway ID.
 * **A long random password** (the gateway takes up to 64 characters). It is
-  in every board's provisioning data until the first boot, so treat it as
-  shared and low-value: it can do nothing but check in.
+  in every board's provisioning data until the first boot. It can only
+  check in, but it is **not low-value**: see below.
+* **Disabled except while boards are being set up** (`disableClient` /
+  `enableClient`; the page can have a switch for it).
 * **Not a topic user.** It is a plugin client like the gateways' logins,
   so the page lists it; it should show it as the provisioning login and not
   offer to give it topics.
 
-What this does not stop: anyone holding the provisioning login can connect
-with another board's gateway ID and read what is sent to that board. The
-broker cannot tell them apart. The **operator's approval** is what protects
-the gateway's own login: approve only a MAC you can match to a board in
-hand, and a second connection with the same client ID (Mosquitto drops the
-first) shows up as the board going offline and online repeatedly.
+What this does not stop (confirmed on a test broker): anyone holding the
+provisioning login can connect with a waiting board's gateway ID and
+receive what is sent to it, **including that board's new login**. The broker
+cannot tell them apart, and checking the MAC does not help, since the real
+board exists and the impostor uses its ID. Mosquitto drops the earlier of two
+connections with the same client ID, so the real board goes offline and
+online repeatedly, which the page can show. Until this is closed (a proposal:
+the board publishes an X25519 public key in `info` and shows a fingerprint
+on its console, the operator compares it, and the page encrypts the login to
+that key), keep the provisioning client disabled except while boards are
+being set up.
 
 ### Gateway logins
 
