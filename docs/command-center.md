@@ -193,7 +193,10 @@ new place. The gateway then connects once more to the earlier broker, with
 the earlier settings, and publishes there a `moved` reply (message: the new
 broker and topic) and empty retained `status` and `info` messages, which
 removes the gateway from the earlier broker's view. If the earlier broker
-cannot be reached within 20 s, this farewell is skipped. The new broker must
+cannot be reached within 20 s, this farewell is skipped. After the farewell the gateway
+reconnects with the new settings and publishes `status` (`online`) and
+`info` again, so a move to the same broker by another route (for example
+from `wss` through a proxy to `mqtts` on the LAN) leaves it shown as online. The new broker must
 already know the gateway's login (`user`, `pass`, `client_id`): set them in
 the same sealed message.
 
