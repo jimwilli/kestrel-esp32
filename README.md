@@ -103,15 +103,21 @@ connection state.
 ## Setup
 
 On first start, or when the BOOT button is held for 3 seconds while the
-board runs, the gateway opens an **open** Wi-Fi network named
-`Kestrel-Setup-xxxx` (the last four hex digits of its MAC address). Join it
-and open `http://192.168.4.1/` in a browser. iPhones, Macs and Windows
+board runs, the gateway opens a Wi-Fi network named `Kestrel-Setup-xxxx`
+(the last four hex digits of its MAC address) and picks a random 8-digit
+code, shown on the display (and the console). The code is the network's
+WPA2 password, and the settings page asks for it before showing anything.
+Join the network and open `http://192.168.4.1/` in a browser; while the
+gateway is connected to its saved network, the page is also at its address
+there (on the display), with the same code. iPhones, Macs and Windows
 usually open the page by themselves. Android phones do not: the gateway
 answers Android's internet check as if it had internet, because otherwise
 Android leaves the network for one that does.
-The network closes 10 minutes after the page was last used. DROP watching
-carries on meanwhile. Anything typed on the page crosses an open network, so
-use setup mode only when nobody untrusted is nearby.
+Five wrong codes lock sign-in for a minute. The network closes 10 minutes
+after a signed-in browser last used the page; the code is then forgotten,
+and the next setup gets a new one. DROP watching carries on meanwhile. The
+page is plain HTTP: over the setup network it is protected by WPA2, but
+over the saved network it crosses that network in the clear.
 
 The page sets:
 
