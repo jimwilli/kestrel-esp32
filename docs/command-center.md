@@ -68,18 +68,40 @@ detects a cut-off download). The image is at most 3 MB.
 
 | Topic | Direction | Retained | Payload |
 |---|---|---|---|
-| `<prefix>/gateway/<id>/status` | from gateway | yes | `online` / `offline` (last will) |
+| `<prefix>/gateway/<id>/status` | from gateway | yes | `online` / `offline` (last will) / `testing` (off the broker for a `test_only` check) |
 | `<prefix>/gateway/<id>/info` | from gateway | yes | JSON: firmware, Wi-Fi, cache, settings |
-| `<prefix>/gateway/<id>/config/set` | to gateway | **no** | JSON: settings to change |
+| `<prefix>/gateway/<id>/config/set` | to gateway | may be | JSON: settings to change (retained rules below) |
 | `<prefix>/gateway/<id>/cmd` | to gateway | **no** | JSON: a command |
 | `<prefix>/gateway/<id>/reply` | from gateway | no | JSON: results |
 | `<prefix>/<DROP serial>`, `<prefix>/<id>` | from gateway | no | CBOR readings (README) |
 
 The gateway subscribes to `config/set` and `cmd` with QoS 1 while the
-setting `remote_config` is true. **It ignores retained messages** on these
-topics, so a message left on the broker is not applied again after each
-reconnection: publish with retain off. Messages may be up to 24 KB. The
-broker should let only the command center publish to these topics.
+setting `remote_config` is true. Messages may be up to 24 KB. The broker
+should let only the command center publish to these topics; the gateway
+itself never publishes to them.
+
+**Commands** (`cmd`) are never taken from a retained message: publish them
+with retain off.
+
+**Settings** (`config/set`) may be retained, so a gateway that is offline
+picks them up when it next connects:
+
+* A retained settings message must carry an `id`; one without is ignored.
+* The gateway acts on each `id` once. It remembers the last 16 ids (kept
+  across restarts), so a retained message is not applied again on every
+  reconnection. Use a new id for every change.
+* A retained message must seal passwords and secret headers (below): a
+  retained plain message holding `pass`, `wifi_pass`, `ota_pass` or a secret
+  header value is rejected.
+* An **empty** retained payload clears the message on the broker; the
+  gateway ignores empty payloads. That is how to **cancel** a change that
+  has not been applied yet, and how to clear one once its final reply
+  (`applied`, `unchanged`, `kept`, `reverted`, `rejected`, `test ok`,
+  `test failed`) has come.
+* Replies for a change picked up this way come as for any other; a reply
+  that cannot be sent at once (the gateway restarted, or was off the broker)
+  is sent when it reconnects, and the last outcome also shows in `info`
+  as `last_change`.
 
 Settings can also arrive **sealed** to the gateway's own key, as
 `{"id": ..., "sealed": {...}}`; see [provisioning.md](provisioning.md),
@@ -94,12 +116,14 @@ in the replies to that request, so the command center can match them.
 {"cmd": "config", "id": "req-42", "ok": true, "state": "applied", "message": "Saved and in use."}
 ```
 
-`ok` is false when something failed, and `message` says what. `id` is null
-for replies that answer no request (a scheduled update, or a trial ending).
+`ok` is JSON true or false: false when something failed, and `message`
+says what. `id` is null for replies that answer no request (a scheduled
+update); trial results (`kept`, `reverted`, `moved`) carry the id of the
+settings message that started the trial.
 
 | `cmd`     | `state` values |
 |-----------|----------------|
-| `config`  | `rejected`, `unchanged`, `applied` (in use, no restart), `restarting` (saved; restarting), `kept` (after the restart, the broker was reached with the new settings), `current` (answer to the `config` command; adds `"config": {…}`) |
+| `config`  | `rejected`, `unchanged`, `applied` (in use, no restart), `restarting` (saved; restarting), `kept` (after the restart, the broker was reached with the new settings), `reverted` (`ok` false: the new settings did not reach the broker within 5 minutes; the message gives the last error; sent with the earlier settings), `moved` (sent to the **earlier** broker and topic when the new settings moved the gateway elsewhere), `testing`, `test ok`, `test failed` (for `test_only`), `current` (answer to the `config` command; adds `"config": {…}`) |
 | `update`  | `checking`, `up to date`, `downloading` (message: the URL, then `25%`, `50%`, `75%`), `installed` (restarting), `failed`, `busy`, `kept` (after the restart: the new firmware reached the broker; message: its version) |
 | `restart` | `restarting` |
 | `info`    | (none; the info message is republished) |
@@ -157,10 +181,27 @@ an out-of-range value rejects it all, and nothing changes.
 
 If any "restart" setting changes, the gateway saves everything, replies
 `restarting` and restarts. The new settings run **on trial**: if the gateway
-has not reached the broker 15 minutes after the restart, it restores the
-settings it had before and restarts again. A `kept` reply confirms the new
-settings. Note that changing `topic` moves all the gateway's topics,
-including the reply to come.
+has not reached the broker 5 minutes after the restart, it restores the
+settings it had before, restarts again, and replies `reverted` (with the
+reason, such as a refused login or a Wi-Fi network not found) once back on
+the earlier broker. A `kept` reply confirms the new settings.
+
+**Moving to another broker or topic.** When the kept settings name another
+broker (scheme, host, port or path) or topic, the `kept` reply goes to the
+new place. The gateway then connects once more to the earlier broker, with
+the earlier settings, and publishes there a `moved` reply (message: the new
+broker and topic) and empty retained `status` and `info` messages, which
+removes the gateway from the earlier broker's view. If the earlier broker
+cannot be reached within 20 s, this farewell is skipped. The new broker must
+already know the gateway's login (`user`, `pass`, `client_id`): set them in
+the same sealed message.
+
+**Testing first.** Add `"test_only": true` to check settings without saving
+them. The gateway replies `testing`, sets its retained status to `testing`,
+leaves the broker, joins the given Wi-Fi network and connects to the given
+broker, then goes back to its own settings and replies `test ok` or
+`test failed` (the message says what failed). Nothing is saved. This takes
+up to about a minute.
 
 Examples:
 
@@ -189,6 +230,14 @@ Examples:
   "config": {"wifi_ssid": "Aeronauts_Only", "wifi_pass_set": true, "host": "…", "…": "…",
              "headers": [{"name": "CF-Access-Client-Secret", "value": null, "secret": true}]}
 }
+```
+
+`last_change` (present once a settings message has been handled) gives
+the outcome of the latest one:
+
+```json
+"last_change": {"id": "r7", "ok": false, "state": "reverted",
+                "message": "The new settings did not reach the broker within 5 minutes (…); the earlier settings are back."}
 ```
 
 In `config`, passwords appear only as `<key>_set` (true when one is saved),

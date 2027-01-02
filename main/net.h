@@ -39,4 +39,11 @@ bool net_sta_ip(char *out, size_t n);
 /* <prefix>/gateway/<id>/<leaf> */
 void net_gateway_topic(char *out, size_t n, const char *leaf);
 
+/* The last Wi-Fi or broker connection error, as text ("" after connecting). */
+const char *net_last_error(void);
+
+/* Connects once to the broker of settings c, publishes reply on its
+ * <topic>/gateway/<id>/reply, and clears the retained status and info there. */
+bool net_farewell(const struct config *c, const char *reply);
+
 #endif

@@ -1,5 +1,6 @@
 #include "net.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,6 +200,21 @@ static void publisher_task(void *arg)
     }
 }
 
+/* ---------- the last connection error (for the trial's "reverted" reply) ---------- */
+
+static char s_last_err[160];
+
+static void last_err(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void last_err(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(s_last_err, sizeof s_last_err, fmt, ap);
+    va_end(ap);
+}
+
+const char *net_last_error(void) { return s_last_err; }
+
 /* ---------- MQTT ---------- */
 
 static void build_uri(const struct config *c, char *out, size_t n)
@@ -252,6 +268,7 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ESP_LOGW(TAG, "MQTT connected to %s (internal RAM free %u, largest block %u)", s_uri,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        s_last_err[0] = '\0';
         esp_mqtt_client_publish(s_mqtt, s_status_topic, "online", 0, 1, 1);
         if (g_cfg.remote_config) {
             esp_mqtt_client_subscribe(s_mqtt, s_set_topic, 1);
@@ -282,13 +299,21 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             else if (e->topic_len == (int)strlen(s_cmd_topic) &&
                      memcmp(e->topic, s_cmd_topic, e->topic_len) == 0)
                 s_in_kind = REMOTE_CMD;
-            /* A retained message is an old one, not meant for now. */
-            if (s_in_kind >= 0 && e->retain)
+            /* Settings may be retained, for a gateway that is offline when they
+               are sent (they carry an id, acted on once); an empty message is
+               the command center clearing them. A retained command is an old
+               one, not meant for now. */
+            if (s_in_kind >= 0 && e->total_data_len == 0)
+                s_in_kind = -1;
+            else if (s_in_kind == REMOTE_CMD && e->retain)
                 ESP_LOGW(TAG, "retained message on %.*s ignored", e->topic_len, e->topic);
             else if (s_in_kind >= 0 && e->total_data_len > IN_MAX)
                 remote_reject(s_in_kind, "message too large");
-            else if (s_in_kind >= 0)
+            else if (s_in_kind >= 0) {
                 s_in = malloc((size_t)e->total_data_len + 1);
+                if (s_in_kind == REMOTE_CONFIG && e->retain)
+                    s_in_kind = REMOTE_CONFIG_RETAINED;
+            }
         }
         if (s_in && e->current_data_offset + e->data_len <= e->total_data_len) {
             memcpy(s_in + e->current_data_offset, e->data, e->data_len);
@@ -300,9 +325,22 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         }
         break;
     case MQTT_EVENT_ERROR:
-        if (e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED)
-            ESP_LOGW(TAG, "MQTT broker refused the connection: code %d",
-                     e->error_handle->connect_return_code);
+        if (e->error_handle->error_type == MQTT_ERROR_TYPE_CONNECTION_REFUSED) {
+            static const char *codes[] = {"", "unacceptable protocol version", "client ID rejected",
+                                          "server unavailable", "bad username or password",
+                                          "not authorized"};
+            int rc = e->error_handle->connect_return_code;
+            ESP_LOGW(TAG, "MQTT broker refused the connection: code %d", rc);
+            last_err("%s refused the connection: %s", s_uri,
+                     rc > 0 && rc < 6 ? codes[rc] : "refused");
+        } else if (e->error_handle->esp_tls_last_esp_err || e->error_handle->esp_transport_sock_errno) {
+            int en = e->error_handle->esp_transport_sock_errno;
+            last_err("could not connect to %s: %s (TLS -0x%04X%s%s)", s_uri,
+                     e->error_handle->esp_tls_last_esp_err
+                         ? esp_err_to_name(e->error_handle->esp_tls_last_esp_err) : "connection failed",
+                     (unsigned)-e->error_handle->esp_tls_stack_err, en ? "; " : "",
+                     en ? strerror(en) : "");
+        }
         break;
     default:
         break;
@@ -522,6 +560,9 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         }
         if (was_up)
             ESP_LOGW(TAG, "Wi-Fi lost: %s (%d)", wifi_reason(d->reason), d->reason);
+        else if (d->reason != WIFI_REASON_ASSOC_LEAVE)
+            last_err("Wi-Fi: could not join \"%s\": %s (reason %d)", g_cfg.wifi_ssid,
+                     wifi_reason(d->reason), d->reason);
         esp_timer_stop(s_retry_timer);
         esp_timer_start_once(s_retry_timer, (uint64_t)s_backoff_s * 1000000);
         if (s_backoff_s < 60)
@@ -667,6 +708,12 @@ bool net_test(const struct config *c, char *msg, size_t n)
     EventBits_t b;
 
     s_testing = true;
+    /* Tell the command center: the gateway drops off the broker during the
+       test. "online" is published again when the main client reconnects. */
+    if (s_mqtt && (xEventGroupGetBits(s_ev) & BIT_MQTT_UP)) {
+        esp_mqtt_client_publish(s_mqtt, s_status_topic, "testing", 0, 1, 1);
+        vTaskDelay(pdMS_TO_TICKS(500)); /* let it go out before the stop */
+    }
     /* The running client's TLS session would hold some 40 KB of internal RAM
        (TLS stays out of PSRAM, which is not encrypted): stop it during the
        test, so the test's own TLS session has room. Restarted after. */
@@ -823,6 +870,49 @@ void net_init(void)
 }
 
 /* ---------- for the rest of the gateway ---------- */
+
+/*
+ * After moving to another broker: connects once to the old one (settings c)
+ * to send a reply there and clear the gateway's retained status and info.
+ * Stops the running client meanwhile (memory), and restarts it after.
+ */
+bool net_farewell(const struct config *c, const char *reply)
+{
+    bool running = s_mqtt && esp_mqtt_client_stop(s_mqtt) == ESP_OK;
+    bool ok = false;
+    char uri[sizeof s_uri], topic[CFG_STR + 48];
+    esp_mqtt_client_config_t m;
+
+    build_uri(c, uri, sizeof uri);
+    fill_mqtt_cfg(c, uri, &m);
+    m.network.disable_auto_reconnect = true;
+    s_test_code = 0;
+    s_test_detail[0] = '\0';
+    xEventGroupClearBits(s_ev, BIT_TEST_UP | BIT_TEST_FAIL);
+    esp_mqtt_client_handle_t t = esp_mqtt_client_init(&m);
+    if (t) {
+        esp_mqtt_client_register_event(t, ESP_EVENT_ANY_ID, test_event, (void *)c);
+        esp_mqtt_client_start(t);
+        EventBits_t b = xEventGroupWaitBits(s_ev, BIT_TEST_UP | BIT_TEST_FAIL, pdFALSE, pdFALSE,
+                                            pdMS_TO_TICKS(20000));
+        if (b & BIT_TEST_UP) {
+            snprintf(topic, sizeof topic, "%s/gateway/%s/reply", c->topic, gateway_id());
+            ok = esp_mqtt_client_publish(t, topic, reply, 0, 1, 0) >= 0;
+            snprintf(topic, sizeof topic, "%s/gateway/%s/status", c->topic, gateway_id());
+            esp_mqtt_client_publish(t, topic, "", 0, 1, 1);
+            snprintf(topic, sizeof topic, "%s/gateway/%s/info", c->topic, gateway_id());
+            esp_mqtt_client_publish(t, topic, "", 0, 1, 1);
+            vTaskDelay(pdMS_TO_TICKS(1500)); /* for the broker's acknowledgements */
+            esp_mqtt_client_disconnect(t);
+        }
+        esp_mqtt_client_stop(t);
+        esp_mqtt_client_destroy(t);
+    }
+    ESP_LOGW(TAG, "farewell to %s: %s", uri, ok ? "sent" : "broker not reached");
+    if (running)
+        esp_mqtt_client_start(s_mqtt);
+    return ok;
+}
 
 bool net_send(const char *topic, const char *data, size_t len, bool retain)
 {

@@ -16,7 +16,7 @@
 
 struct cJSON;
 
-enum { REMOTE_CONFIG = 0, REMOTE_CMD = 1 };
+enum { REMOTE_CONFIG = 0, REMOTE_CMD = 1, REMOTE_CONFIG_RETAINED = 2 };
 
 void remote_init(void);
 

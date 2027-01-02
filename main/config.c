@@ -437,6 +437,28 @@ esp_err_t config_trial_begin(void)
     return err;
 }
 
+bool config_trial_prev(struct config *out)
+{
+    nvs_handle_t h;
+    struct stored *s = malloc(sizeof *s);
+    size_t n = sizeof *s;
+    bool ok = false;
+    if (!s || nvs_open(NS, NVS_READONLY, &h) != ESP_OK) {
+        free(s);
+        return false;
+    }
+    if (nvs_get_blob(h, "cfg_prev", s, &n) == ESP_OK && n == sizeof *s && s->version == CFG_VERSION) {
+        *out = s->c;
+        out->ca_pem = load_pem(h, "ca_prev");
+        out->ota_ca_pem = NULL;
+        ok = true;
+    }
+    memset(s, 0, sizeof *s); /* passwords */
+    free(s);
+    nvs_close(h);
+    return ok;
+}
+
 bool config_trial_pending(void)
 {
     nvs_handle_t h;

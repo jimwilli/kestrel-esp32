@@ -84,6 +84,8 @@ const char *band_name(uint8_t band);
  */
 esp_err_t config_trial_begin(void);
 bool config_trial_pending(void);
+/* The settings kept when the trial began (free with config_free). */
+bool config_trial_prev(struct config *out);
 void config_trial_end(bool keep);
 
 const char *scheme_name(uint8_t scheme);
