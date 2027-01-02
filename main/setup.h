@@ -13,4 +13,9 @@ void setup_start(void);
 bool setup_active(void);
 const char *setup_ssid(void);
 
+/* The current code (Wi-Fi password and sign-in), and seconds until setup
+ * closes for lack of use. */
+const char *setup_code(void);
+int setup_seconds_left(void);
+
 #endif

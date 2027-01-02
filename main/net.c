@@ -555,14 +555,20 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
-void net_ap(bool on, const char *ssid)
+void net_ap(bool on, const char *ssid, const char *pass)
 {
     if (on) {
         wifi_config_t ap = {0};
         ap.ap.ssid_len = (uint8_t)strnlen(ssid, sizeof ap.ap.ssid);
         memcpy(ap.ap.ssid, ssid, ap.ap.ssid_len);
         ap.ap.channel = 1; /* follows the station's channel when it is connected */
-        ap.ap.authmode = WIFI_AUTH_OPEN;
+        if (pass && strlen(pass) >= 8) {
+            strlcpy((char *)ap.ap.password, pass, sizeof ap.ap.password);
+            ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
+            ap.ap.pairwise_cipher = WIFI_CIPHER_TYPE_CCMP;
+        } else {
+            ap.ap.authmode = WIFI_AUTH_OPEN;
+        }
         ap.ap.max_connection = 4;
         s_ap_on = true;
         esp_wifi_set_mode(WIFI_MODE_APSTA);
@@ -814,6 +820,15 @@ bool net_send(const char *topic, const char *data, size_t len, bool retain)
 }
 
 bool net_online(void) { return s_ev && (xEventGroupGetBits(s_ev) & BIT_MQTT_UP); }
+
+bool net_sta_ip(char *out, size_t n)
+{
+    esp_netif_ip_info_t ip;
+    if (!net_has_ip() || !s_sta || esp_netif_get_ip_info(s_sta, &ip) != ESP_OK || !ip.ip.addr)
+        return false;
+    snprintf(out, n, IPSTR, IP2STR(&ip.ip));
+    return true;
+}
 
 bool net_has_ip(void) { return s_ev && (xEventGroupGetBits(s_ev) & BIT_GOT_IP); }
 

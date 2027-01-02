@@ -15,8 +15,9 @@ void net_init(void);
  * the queue is full. Does nothing if MQTT is not configured. */
 void net_publish(const char *topic, const uint8_t *data, size_t len);
 
-/* The setup access point, alongside the station connection. */
-void net_ap(bool on, const char *ssid);
+/* The setup access point, alongside the station connection: WPA2 with the
+ * password given (8 or more characters), else open. */
+void net_ap(bool on, const char *ssid, const char *pass);
 
 /* Scan for networks: JSON array of {"ssid","rssi","secure"}. Caller frees. */
 char *net_scan_json(void);
@@ -31,6 +32,9 @@ bool net_send(const char *topic, const char *data, size_t len, bool retain);
 /* Connected to the broker / to Wi-Fi with an address. */
 bool net_online(void);
 bool net_has_ip(void);
+
+/* The address on the saved network, as text; false if there is none. */
+bool net_sta_ip(char *out, size_t n);
 
 /* <prefix>/gateway/<id>/<leaf> */
 void net_gateway_topic(char *out, size_t n, const char *leaf);

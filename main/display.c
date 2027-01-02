@@ -18,9 +18,7 @@
 /* One line (21 characters at most) saying what the gateway is doing. */
 static void status_line(char *out, size_t n)
 {
-    if (setup_active())
-        snprintf(out, n, "Setup network open");
-    else if (!g_cfg.configured)
+    if (!g_cfg.configured)
         snprintf(out, n, "Not set up");
     else if (!net_has_ip())
         snprintf(out, n, "Joining Wi-Fi...");
@@ -32,9 +30,32 @@ static void status_line(char *out, size_t n)
         snprintf(out, n, "Online: %.13s", g_cfg.topic);
 }
 
+/* While setup is open: how to reach the page, and the code. */
+static void draw_setup(void)
+{
+    char line[32], ip[16];
+    int left = setup_seconds_left() % 3600;
+    oled_clear();
+    snprintf(line, sizeof line, "SETUP  %d:%02d left", left / 60, left % 60);
+    oled_text_center(0, line, 1);
+    oled_text_center(1, setup_ssid(), 1);
+    oled_text_center(2, "Password and code", 1);
+    oled_text_center(3, setup_code(), 2);
+    oled_text_center(5, "http://192.168.4.1", 1);
+    if (net_sta_ip(ip, sizeof ip)) {
+        snprintf(line, sizeof line, "http://%.15s", ip);
+        oled_text_center(6, line, 1);
+    }
+    oled_show();
+}
+
 static void draw(void)
 {
     char line[24];
+    if (setup_active()) {
+        draw_setup();
+        return;
+    }
     oled_clear();
     snprintf(line, sizeof line, "Gateway %s", gateway_id());
     oled_text_center(0, line, 1);
@@ -51,7 +72,6 @@ static void draw(void)
         oled_text_center(3, "No key", 1);
     }
 
-    if (setup_active()) oled_text_center(6, setup_ssid(), 1);
     oled_hline(55);
     status_line(line, sizeof line);
     oled_text_center(7, line, 1);

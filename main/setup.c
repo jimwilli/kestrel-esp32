@@ -1,10 +1,16 @@
 /*
- * Setup mode: an open Wi-Fi access point with a settings page.
+ * Setup mode: a Wi-Fi access point with a settings page.
  *
  * It starts when nothing has been saved yet, or when the BOOT button is held
- * for 3 seconds. It stops 10 minutes after the last page request, or when
- * settings are saved (the board then restarts with them). DROP watching
- * carries on meanwhile.
+ * for 3 seconds. It stops 10 minutes after the last request from a signed-in
+ * browser, or when settings are saved (the board then restarts with them).
+ * DROP watching carries on meanwhile.
+ *
+ * Each time it starts, it picks a random 8-digit code, shown on the display
+ * and the console. The code is the access point's WPA2 password, and the
+ * page asks for it before showing anything (also when it is reached over the
+ * saved network). Five wrong codes lock sign-in for a minute. The code and
+ * the session are forgotten when setup closes.
  */
 #include "setup.h"
 
@@ -20,6 +26,7 @@
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -43,6 +50,14 @@ static httpd_handle_t s_httpd;
 static volatile bool s_active, s_dns_run;
 static volatile int64_t s_last_use;
 static char s_ssid[33];
+static char s_code[9];     /* 8 digits: the WPA2 password and the sign-in code */
+static char s_session[33]; /* cookie value of signed-in browsers */
+static int s_bad_codes;
+static int64_t s_locked_until;
+
+#define COOKIE "kestrel_setup"
+#define BAD_CODES_MAX 5
+#define LOCK_US (60 * 1000000LL)
 
 /* Settings test, run in its own task. */
 static struct config s_test_cfg;
@@ -393,6 +408,33 @@ static const char *form_to_config(const char *body, const struct config *base, s
     return err ? err : herr;
 }
 
+/* ---------- sign-in ---------- */
+
+static void random_digits(char *out, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint32_t r;
+        do r = esp_random(); while (r >= 4294967290u); /* no bias: a multiple of 10 */
+        out[i] = (char)('0' + r % 10);
+    }
+    out[n] = '\0';
+}
+
+static bool same(const char *a, const char *b, size_t n)
+{
+    unsigned d = 0;
+    for (size_t i = 0; i < n; i++) d |= (unsigned char)a[i] ^ (unsigned char)b[i];
+    return d == 0;
+}
+
+static bool signed_in(httpd_req_t *req)
+{
+    char v[40];
+    size_t n = sizeof v;
+    return s_session[0] && httpd_req_get_cookie_val(req, COOKIE, v, &n) == ESP_OK &&
+           strlen(v) == 32 && same(v, s_session, 32);
+}
+
 /* ---------- pages ---------- */
 
 static const char PAGE_HEAD[] =
@@ -429,11 +471,70 @@ static void input(struct text *t, const char *label, const char *name, const cha
     tprintf(t, "\" %s>", extra ? extra : "");
 }
 
+static esp_err_t login_page(httpd_req_t *req, const char *msg)
+{
+    struct text t = {.cap = 2048};
+    if (!(t.p = malloc(t.cap)))
+        return httpd_resp_send_500(req);
+    tprintf(&t, "%s<h1>Kestrel gateway setup</h1><p class=small>Gateway %s.</p>"
+            "<form method=post action=/login><label for=code>Code shown on the gateway's "
+            "display</label><input id=code name=code inputmode=numeric autocomplete=off "
+            "autofocus maxlength=12><button>Sign in</button></form>",
+            PAGE_HEAD, gateway_id());
+    if (msg) {
+        tprintf(&t, "<p class=bad style='padding:.5em'>");
+        html(&t, msg);
+        tprintf(&t, "</p>");
+    }
+    tprintf(&t, "</body></html>");
+    return send_page(req, &t);
+}
+
+static esp_err_t login_post(httpd_req_t *req)
+{
+    char body[128] = "", code[16], digits[16];
+    int n = httpd_req_recv(req, body, sizeof body - 1);
+    body[n > 0 ? n : 0] = '\0';
+    int64_t now = esp_timer_get_time();
+    if (now < s_locked_until)
+        return login_page(req, "Too many wrong codes. Wait a minute and try again.");
+    field(body, "code", code, sizeof code);
+    size_t d = 0;
+    for (const char *c = code; *c && d < 8; c++)
+        if (isdigit((unsigned char)*c)) digits[d++] = *c; /* ignore spaces and dashes */
+    digits[d] = '\0';
+    if (d != 8 || !same(digits, s_code, 8)) {
+        if (++s_bad_codes >= BAD_CODES_MAX) {
+            s_bad_codes = 0;
+            s_locked_until = now + LOCK_US;
+            ESP_LOGW(TAG, "%d wrong setup codes: sign-in locked for a minute", BAD_CODES_MAX);
+        }
+        return login_page(req, "That code is not right.");
+    }
+    s_bad_codes = 0;
+    s_last_use = now;
+    char cookie[96];
+    snprintf(cookie, sizeof cookie, COOKIE "=%s; Path=/; HttpOnly; SameSite=Strict", s_session);
+    httpd_resp_set_hdr(req, "Set-Cookie", cookie);
+    httpd_resp_set_status(req, "303 See Other");
+    httpd_resp_set_hdr(req, "Location", "/");
+    return httpd_resp_send(req, NULL, 0);
+}
+
+/* For requests other than the page itself: refuse without a session. */
+static esp_err_t refuse(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "403 Forbidden");
+    return httpd_resp_sendstr(req, "Sign in first (reload the page).");
+}
+
 static esp_err_t page_get(httpd_req_t *req)
 {
     struct text t = {.cap = 12 * 1024};
     char num[12];
 
+    if (!signed_in(req))
+        return login_page(req, NULL);
     s_last_use = esp_timer_get_time();
     if (!(t.p = malloc(t.cap)))
         return httpd_resp_send_500(req);
@@ -642,6 +743,10 @@ static esp_err_t save_post(httpd_req_t *req)
     char *body = read_body(req);
     const char *err;
 
+    if (!signed_in(req)) {
+        free(body);
+        return refuse(req);
+    }
     s_last_use = esp_timer_get_time();
     if (!body)
         return message_page(req, "400 Bad Request", "The form was too large.", true);
@@ -675,6 +780,8 @@ static esp_err_t test_post(httpd_req_t *req)
     char *body;
     const char *err;
 
+    if (!signed_in(req))
+        return refuse(req);
     s_last_use = esp_timer_get_time();
     if (s_test_state == 1) {
         httpd_resp_set_status(req, "409 Conflict");
@@ -701,6 +808,8 @@ static esp_err_t test_post(httpd_req_t *req)
 static esp_err_t test_get(httpd_req_t *req)
 {
     struct text t = {.cap = 256};
+    if (!signed_in(req))
+        return refuse(req);
     s_last_use = esp_timer_get_time();
     if (!(t.p = malloc(t.cap)))
         return httpd_resp_send_500(req);
@@ -717,6 +826,8 @@ static esp_err_t test_get(httpd_req_t *req)
 
 static esp_err_t scan_get(httpd_req_t *req)
 {
+    if (!signed_in(req))
+        return refuse(req);
     s_last_use = esp_timer_get_time();
     char *j = net_scan_json();
     if (!j)
@@ -743,8 +854,16 @@ static esp_err_t no_content(httpd_req_t *req)
 /* Other systems' checks, and any other address: send them to the page. */
 static esp_err_t redirect(httpd_req_t *req, httpd_err_code_t err)
 {
+    struct sockaddr_in6 local;
+    socklen_t ll = sizeof local;
+    char ip[48] = "";
+    int fd = httpd_req_to_sockfd(req);
+    if (getsockname(fd, (struct sockaddr *)&local, &ll) == 0)
+        inet_ntop(local.sin6_family, local.sin6_family == AF_INET6 ? (void *)&local.sin6_addr
+                  : (void *)&((struct sockaddr_in *)&local)->sin_addr, ip, sizeof ip);
     httpd_resp_set_status(req, "302 Found");
-    httpd_resp_set_hdr(req, "Location", "http://" AP_IP "/");
+    /* The captive portal for the setup network; the page itself otherwise. */
+    httpd_resp_set_hdr(req, "Location", strstr(ip, AP_IP) ? "http://" AP_IP "/" : "/");
     return httpd_resp_send(req, NULL, 0);
 }
 
@@ -759,13 +878,23 @@ static void setup_stop_locked(void)
         s_httpd = NULL;
     }
     s_dns_run = false;
-    net_ap(false, NULL);
+    net_ap(false, NULL, NULL);
+    memset(s_code, 0, sizeof s_code);
+    memset(s_session, 0, sizeof s_session);
     s_active = false;
     printf("\nSetup network \"%s\" closed.\n", s_ssid);
 }
 
 bool setup_active(void) { return s_active; }
 const char *setup_ssid(void) { return s_ssid; }
+const char *setup_code(void) { return s_code; }
+
+int setup_seconds_left(void)
+{
+    if (!s_active) return 0;
+    int64_t left = IDLE_TIMEOUT_US - (esp_timer_get_time() - s_last_use);
+    return left > 0 ? (int)(left / 1000000) : 0;
+}
 
 void setup_start(void)
 {
@@ -776,7 +905,14 @@ void setup_start(void)
         return;
     }
     snprintf(s_ssid, sizeof s_ssid, "Kestrel-Setup-%s", gateway_id() + 8);
-    net_ap(true, s_ssid);
+    random_digits(s_code, 8);
+    for (int i = 0; i < 32; i += 8) {
+        uint32_t r = esp_random();
+        snprintf(s_session + i, 9, "%08lx", (unsigned long)r);
+    }
+    s_bad_codes = 0;
+    s_locked_until = 0;
+    net_ap(true, s_ssid, s_code);
 
     httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
     hc.stack_size = 8192;
@@ -785,6 +921,7 @@ void setup_start(void)
     if (httpd_start(&s_httpd, &hc) == ESP_OK) {
         const httpd_uri_t uris[] = {
             {.uri = "/", .method = HTTP_GET, .handler = page_get},
+            {.uri = "/login", .method = HTTP_POST, .handler = login_post},
             {.uri = "/save", .method = HTTP_POST, .handler = save_post},
             {.uri = "/test", .method = HTTP_POST, .handler = test_post},
             {.uri = "/test", .method = HTTP_GET, .handler = test_get},
@@ -804,8 +941,12 @@ void setup_start(void)
     s_active = true;
     s_last_use = esp_timer_get_time();
     s_test_state = 0;
-    printf("\nSetup: join the open Wi-Fi network \"%s\" and open http://" AP_IP "/ in a "
-           "browser (it closes after 10 minutes without use).\n", s_ssid);
+    char sta[16];
+    bool on_sta = net_sta_ip(sta, sizeof sta);
+    printf("\nSetup: join the Wi-Fi network \"%s\" (password %s) and open http://" AP_IP
+           "/%s%s%s, then sign in with the same code. It closes after 10 minutes without "
+           "use.\n", s_ssid, s_code, on_sta ? ", or http://" : "", on_sta ? sta : "",
+           on_sta ? "/ from the saved network" : "");
     xSemaphoreGive(s_lock);
 }
 
