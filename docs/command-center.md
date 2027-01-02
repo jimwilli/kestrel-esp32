@@ -178,6 +178,7 @@ an out-of-range value rejects it all, and nothing changes.
 | `ota_user`, `ota_pass` | string ≤ 64 | | at once |
 | `ota_check_h` | 0–720 | hours between checks; 0: only when told | at once |
 | `ota_ca_pem` | string (PEM) or `""` | update site CA; `""`: public CAs | at once |
+| `test_only` | bool | see "Testing first" below; nothing is saved | — |
 
 If any "restart" setting changes, the gateway saves everything, replies
 `restarting` and restarts. The new settings run **on trial**: if the gateway
