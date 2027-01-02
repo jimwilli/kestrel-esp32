@@ -30,6 +30,7 @@
 #include "freertos/task.h"
 #include "report.h"
 #include "sdkconfig.h"
+#include "xtask.h"
 
 #if CONFIG_KESTREL_GPS
 
@@ -528,7 +529,7 @@ void gps_init(void)
     }
     pps_init();
     s_info.course_dd = -1;
-    xTaskCreate(gps_task, "gps", 4096, NULL, 4, NULL);
+    xtask_create(gps_task, "gps", 4096, NULL, 4, NULL);
 }
 
 bool gps_get(struct gps_info *out)

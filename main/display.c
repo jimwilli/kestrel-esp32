@@ -12,6 +12,7 @@
 #include "provision.h"
 #include "sdkconfig.h"
 #include "setup.h"
+#include "xtask.h"
 
 #if CONFIG_KESTREL_DISPLAY
 
@@ -90,7 +91,7 @@ void display_init(void)
 {
     if (!oled_init()) return;
     draw();
-    xTaskCreate(display_task, "display", 3072, NULL, tskIDLE_PRIORITY + 1, NULL);
+    xtask_create(display_task, "display", 3072, NULL, tskIDLE_PRIORITY + 1, NULL);
 }
 
 #else

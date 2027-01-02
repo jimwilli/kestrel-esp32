@@ -249,7 +249,9 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         set_ws_headers(e->client, &g_cfg);
         break;
     case MQTT_EVENT_CONNECTED:
-        ESP_LOGW(TAG, "MQTT connected to %s", s_uri);
+        ESP_LOGW(TAG, "MQTT connected to %s (internal RAM free %u, largest block %u)", s_uri,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         esp_mqtt_client_publish(s_mqtt, s_status_topic, "online", 0, 1, 1);
         if (g_cfg.remote_config) {
             esp_mqtt_client_subscribe(s_mqtt, s_set_topic, 1);
@@ -645,13 +647,13 @@ static void test_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                    e->error_handle->esp_transport_sock_errno) {
             int en = e->error_handle->esp_transport_sock_errno;
             snprintf(s_test_detail, sizeof s_test_detail,
-                     "%s (TLS -0x%04X; socket error %d%s%s; free memory %u KB, largest block %u KB)",
+                     "%s (TLS -0x%04X; socket error %d%s%s; internal RAM free %u KB, largest block %u KB)",
                      e->error_handle->esp_tls_last_esp_err
                          ? esp_err_to_name(e->error_handle->esp_tls_last_esp_err) : "connection failed",
                      (unsigned)-e->error_handle->esp_tls_stack_err, en, en ? ": " : "",
                      en ? strerror(en) : "",
-                     (unsigned)(esp_get_free_heap_size() / 1024),
-                     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_8BIT) / 1024));
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024));
         }
         xEventGroupSetBits(s_ev, BIT_TEST_FAIL);
     } else if (id == MQTT_EVENT_DISCONNECTED) {
@@ -665,6 +667,10 @@ bool net_test(const struct config *c, char *msg, size_t n)
     EventBits_t b;
 
     s_testing = true;
+    /* The running client's TLS session would hold some 40 KB of internal RAM
+       (TLS stays out of PSRAM, which is not encrypted): stop it during the
+       test, so the test's own TLS session has room. Restarted after. */
+    bool mqtt_was_running = s_mqtt && esp_mqtt_client_stop(s_mqtt) == ESP_OK;
     esp_timer_stop(s_retry_timer);
     s_roaming = false;
     esp_wifi_disconnect();
@@ -737,7 +743,11 @@ bool net_test(const struct config *c, char *msg, size_t n)
     build_uri(c, uri, sizeof uri);
     fill_mqtt_cfg(c, uri, &m);
     m.network.disable_auto_reconnect = true;
-    m.credentials.client_id = NULL; /* a different id, so the running client stays connected */
+    /* The gateway's own client ID (the broker binds each gateway's login to it):
+       the running client is stopped during the test, so nothing is taken over. */
+    ESP_LOGW(TAG, "test: internal RAM free %u, largest block %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     s_test_code = 0;
     s_test_detail[0] = '\0';
     xEventGroupClearBits(s_ev, BIT_TEST_UP | BIT_TEST_FAIL);
@@ -775,6 +785,8 @@ restore:
         sta_config_apply(&g_cfg);
         join();
     }
+    if (mqtt_was_running)
+        esp_mqtt_client_start(s_mqtt); /* connects once Wi-Fi is back */
     return ok;
 }
 

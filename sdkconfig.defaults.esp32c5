@@ -12,6 +12,21 @@ CONFIG_SPIRAM_USE_MALLOC=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
 CONFIG_SPIRAM_SPEED_80M=y
 # TLS buffers stay in internal RAM: PSRAM on rev v1.0 chips is never encrypted.
+# Wi-Fi/lwIP packet buffers and the Bluetooth stack go to PSRAM instead, so
+# internal RAM has room for TLS with the setup network and page open (TLS
+# traffic is encrypted in those buffers; the setup page over plain HTTP is not).
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Code and data share the C5's 320 KB of SRAM: run the Wi-Fi driver from
+# flash (a little slower at peak, which telemetry never needs) to leave room.
+CONFIG_ESP_WIFI_IRAM_OPT=n
+CONFIG_ESP_WIFI_EXTRA_IRAM_OPT=n
+CONFIG_ESP_WIFI_RX_IRAM_OPT=n
+CONFIG_ESP_WIFI_SLP_IRAM_OPT=n
+# TLS in internal RAM, as small as the broker allows: the gateway only sends
+# small messages, and needs no server certificate after the handshake.
+CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048
+CONFIG_MBEDTLS_SSL_KEEP_PEER_CERTIFICATE=n
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 
 # OTA updates: a new image runs on trial until it reaches the MQTT broker;
 # if it restarts first, the bootloader returns to the previous one.

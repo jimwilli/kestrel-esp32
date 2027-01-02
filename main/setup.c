@@ -25,6 +25,7 @@
 #include "driver/gpio.h"
 #include "esp_app_desc.h"
 #include "esp_http_server.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "esp_system.h"
@@ -36,6 +37,7 @@
 #include "net.h"
 #include "sdkconfig.h"
 #include "soc/soc_caps.h"
+#include "xtask.h"
 
 static const char *TAG = "setup";
 
@@ -48,6 +50,7 @@ static const char *TAG = "setup";
 static SemaphoreHandle_t s_lock;
 static httpd_handle_t s_httpd;
 static volatile bool s_active, s_dns_run;
+static bool s_dns_ext, s_test_ext; /* their stacks are in PSRAM */
 static volatile int64_t s_last_use;
 static char s_ssid[33];
 static char s_code[9];     /* 8 digits: the WPA2 password and the sign-in code */
@@ -78,7 +81,7 @@ static void dns_task(void *arg)
         ESP_LOGW(TAG, "DNS server could not start");
         if (sock >= 0)
             close(sock);
-        vTaskDelete(NULL);
+        xtask_exit(s_dns_ext);
         return;
     }
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -110,7 +113,7 @@ static void dns_task(void *arg)
         sendto(sock, buf, n, 0, (struct sockaddr *)&from, fl);
     }
     close(sock);
-    vTaskDelete(NULL);
+    xtask_exit(s_dns_ext);
 }
 
 /* ---------- small helpers ---------- */
@@ -327,7 +330,14 @@ static const char *form_headers(const char *body, const struct config *base, str
  */
 static const char *form_to_config(const char *body, const struct config *base, struct config *c)
 {
-    static char ca[CFG_CA_MAX + 1], ota_ca[CFG_CA_MAX + 1];
+    /* Certificates are public: kept in PSRAM, made on first use, not in
+       internal RAM (which TLS needs). */
+    static char *ca, *ota_ca;
+    if (!ca) ca = heap_caps_malloc(CFG_CA_MAX + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ota_ca) ota_ca = heap_caps_malloc(CFG_CA_MAX + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ca) ca = malloc(CFG_CA_MAX + 1);             /* boards without PSRAM */
+    if (!ota_ca) ota_ca = malloc(CFG_CA_MAX + 1);
+    if (!ca || !ota_ca) return "Out of memory.";
     char v[CFG_URL];
 
     *c = *base;
@@ -376,7 +386,7 @@ static const char *form_to_config(const char *body, const struct config *base, s
     c->console_json = field(body, "console", v, sizeof v);
     c->remote_config = field(body, "remote", v, sizeof v);
     const char *herr = form_headers(body, base, c);
-    field(body, "ca", ca, sizeof ca);
+    field(body, "ca", ca, CFG_CA_MAX + 1);
     trim(ca);
     field(body, "ota_url", c->ota_url, sizeof c->ota_url);
     trim(c->ota_url);
@@ -388,7 +398,7 @@ static const char *form_to_config(const char *body, const struct config *base, s
         c->ota_pass[0] = '\0';
     field(body, "ota_h", v, sizeof v);
     long oh = v[0] ? strtol(v, NULL, 10) : 0;
-    field(body, "ota_ca", ota_ca, sizeof ota_ca);
+    field(body, "ota_ca", ota_ca, CFG_CA_MAX + 1);
     trim(ota_ca);
 
     if (c->host[0] && (port < 1 || port > 65535))
@@ -772,7 +782,7 @@ static void test_task(void *arg)
 {
     s_test_ok = net_test(&s_test_cfg, s_test_msg, sizeof s_test_msg);
     s_test_state = 2;
-    vTaskDelete(NULL);
+    xtask_exit(s_test_ext);
 }
 
 static esp_err_t test_post(httpd_req_t *req)
@@ -798,7 +808,7 @@ static esp_err_t test_post(httpd_req_t *req)
         return httpd_resp_sendstr(req, err);
     }
     s_test_state = 1;
-    if (xTaskCreate(test_task, "settings_test", 6144, NULL, 3, NULL) != pdPASS) {
+    if (!xtask_create(test_task, "settings_test", 6144, NULL, 3, &s_test_ext)) {
         s_test_state = 0;
         return httpd_resp_send_500(req);
     }
@@ -937,10 +947,13 @@ void setup_start(void)
         ESP_LOGE(TAG, "web server could not start");
     }
     s_dns_run = true;
-    xTaskCreate(dns_task, "dns", 3072, NULL, 3, NULL);
+    xtask_create(dns_task, "dns", 3072, NULL, 3, &s_dns_ext);
     s_active = true;
     s_last_use = esp_timer_get_time();
     s_test_state = 0;
+    ESP_LOGW(TAG, "internal RAM free %u, largest block %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     char sta[16];
     bool on_sta = net_sta_ip(sta, sizeof sta);
     printf("\nSetup: join the Wi-Fi network \"%s\" (password %s) and open http://" AP_IP

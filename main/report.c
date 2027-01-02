@@ -22,6 +22,7 @@
 #include "gps.h"
 #include "net.h"
 #include "sdkconfig.h"
+#include "xtask.h"
 
 static const char *TAG = "report";
 
@@ -914,7 +915,7 @@ void report_tick(int64_t now)
 void report_init(void)
 {
     s_printq = xQueueCreate(2, sizeof(char *));
-    xTaskCreate(printer_task, "report", 3072, NULL, 1, NULL);
+    xtask_create(printer_task, "report", 3072, NULL, 1, NULL);
     s_start = esp_timer_get_time();
     window_align();
 }
